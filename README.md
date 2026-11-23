@@ -52,6 +52,8 @@ tuning.
   cache and from YouTube storyboards, so hovering never waits for a download
 * Videos under ten minutes always start from the beginning
 * A failed `yt-dlp` load is explained on screen instead of closing the player
+* A picture that stops because a server sends damaged video data goes on behind the damaged
+  piece by itself
 * Debanding, `gpu-next` on Vulkan and HDR passthrough
 
 ## Install
