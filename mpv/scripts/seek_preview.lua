@@ -402,6 +402,20 @@ local function filters()
                  .. "format=bgra,showinfo"
 end
 
+-- Five failed slices in a row end the slicing for this file, and the seek
+-- bar then shows an empty box wherever no storyboard covers it. That is
+-- said once, with the last reason, since a slicing that never works leaves
+-- nothing else to see. A dump with no video in it gives 0 pictures and
+-- 0 times, which all_formats=yes in the ytdl hook causes, see
+-- script-opts/ytdl_hook.conf.
+local function failed(why)
+    failures = failures + 1
+    msg.verbose(why)
+    if failures == 5 then
+        msg.warn("no previews from the cache for this file, 5 slices in a row failed, the last: " .. why)
+    end
+end
+
 local function decoded(job, my_gen, raw, res)
     if my_gen ~= gen then return end
     local times = {}
@@ -413,8 +427,8 @@ local function decoded(job, my_gen, raw, res)
     -- cannot be mapped to video time and its pictures would be wrong
     local reached = job.b >= job.range_end - 0.01
     if res.status ~= 0 or n == 0 or n ~= #times then
-        failures = failures + 1
-        msg.verbose(("slice %.1f to %.1f gave %d pictures and %d times"):format(job.a, job.b, n, #times))
+        failed(("slice %.1f to %.1f gave %d pictures and %d times, ffmpeg exit %s")
+               :format(job.a, job.b, n, #times, tostring(res.status)))
         if job.chain then job.chain.last_b = job.b end
         return
     end
@@ -430,8 +444,7 @@ local function decoded(job, my_gen, raw, res)
     end
     if not store(raw, kept, size) then
         forget(kept)
-        failures = failures + 1
-        msg.verbose("could not store the pictures of a slice")
+        failed("could not store the pictures of a slice")
         if job.chain then job.chain.last_b = job.b end
         return
     end
@@ -458,10 +471,10 @@ local function cut(job)
     local my_gen = gen
     local slice = dir .. "/slice.mkv"
     local raw = dir .. "/slice.bgra"
-    run({ "dump-cache", ("%.3f"):format(job.a), ("%.3f"):format(job.b), slice }, function(ok)
+    run({ "dump-cache", ("%.3f"):format(job.a), ("%.3f"):format(job.b), slice }, function(ok, _, err)
         if my_gen ~= gen then return end
         if not ok then
-            failures = failures + 1
+            failed(("dump-cache %.1f to %.1f failed: %s"):format(job.a, job.b, tostring(err)))
             busy = false
             if job.chain then job.chain.last_b = job.b end
             return
