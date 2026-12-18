@@ -538,13 +538,25 @@ local function storyboard()
         -- full grid and cut into exactly columns x rows pictures, so picture n
         -- always sits at offset n. A sheet that failed to download ends the
         -- file there, since every later picture would shift.
-        local vf = ("pad=%d:%d:0:0:black,untile=%dx%d,scale=%d:%d:flags=lanczos,format=bgra")
-                   :format(pick.width * pick.columns, pick.height * pick.rows,
-                           pick.columns, pick.rows, bw, bh)
+        --
+        -- The full grid is the first sheet's own size, and never less than
+        -- yt-dlp's picture size times the grid. yt-dlp's size can be a pixel
+        -- short: a 2:1 video listed 89x45 pictures on sheets 900 px wide with
+        -- 10 in a row, and padding to 890 px failed on every sheet. The first
+        -- sheet is a full one unless it is the only one. Its pictures were
+        -- 45 px high, which 4:2:0 colour cannot be cut at, so the sheet
+        -- turns into RGB before it is cut.
         local cmd = { "nice", "-n", "10", "sh", "-c",
-            'out=$1; vf=$2; shift 2; : > "$out"; for f in "$@"; do [ -s "$f" ] || exit 0; ' ..
+            'out=$1; grid=$2; gw=$3; gh=$4; scale=$5; shift 5; : > "$out"; [ -s "$1" ] || exit 0; ' ..
+            's=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height ' ..
+            '-of csv=p=0:s=x "$1") || exit 1; ' ..
+            '[ "${s%x*}" -gt "$gw" ] 2>/dev/null && gw=${s%x*}; ' ..
+            '[ "${s#*x}" -gt "$gh" ] 2>/dev/null && gh=${s#*x}; ' ..
+            'vf="format=bgra,pad=$gw:$gh:0:0:black,untile=$grid,$scale"; for f in "$@"; do [ -s "$f" ] || exit 0; ' ..
             'ffmpeg -nostdin -v error -i "$f" -vf "$vf" -f rawvideo -pix_fmt bgra - >> "$out" || exit 1; done',
-            "sh", out, vf }
+            "sh", out, ("%dx%d"):format(pick.columns, pick.rows),
+            tostring(pick.width * pick.columns), tostring(pick.height * pick.rows),
+            ("scale=%d:%d:flags=lanczos,format=bgra"):format(bw, bh) }
         for _, s in ipairs(sheets) do cmd[#cmd + 1] = s end
         launch(cmd, function(status, stderr)
                 if my_gen ~= gen then return end
