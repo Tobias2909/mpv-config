@@ -2,8 +2,8 @@
 --
 -- Sources (normalised to JSONL by ~/.local/bin/mpv-chat-source):
 --   * Twitch live      -- anonymous IRC
---   * YouTube live     -- yt-dlp's live_chat track, tailed while it streams
---   * YouTube VOD      -- same track, replayed against time-pos
+--   * YouTube live     -- yt-dlp's live_chat download, tailed while it streams
+--   * YouTube VOD      -- same download, replayed against time-pos
 --
 -- F10 cycles: off -> beside -> over -> off
 --   beside : video shrinks into the left 3/4, chat gets its own column
@@ -652,15 +652,35 @@ end
 -- in a session that began on Twitch still reports the channel's title.
 -- Checking the title first reconnected the Twitch chat over a YouTube stream.
 -- Does this YouTube video actually HAVE chat? mpv already knows: ytdl_hook
--- turns yt-dlp's subtitle list into tracks, and a live stream or a was-live
--- VOD with replay carries one whose `lang` is exactly "live_chat". A plain
--- upload has none. Verified at file-loaded time (not just later) on all three
--- cases: is_live -> present, was_live -> present, normal upload -> absent.
--- This costs NOTHING -- no probe, no second yt-dlp call -- because the JSON
--- was already fetched to play the video.
--- Note it must match the lang, not merely "has subtitles": an ordinary video
--- with captions has sub tracks too.
-local function youtube_has_chat()
+-- ran yt-dlp to play the video, and a live stream or a was-live VOD with
+-- replay lists a subtitle whose language is exactly "live_chat". A plain
+-- upload has none. This costs NOTHING -- no probe, no second yt-dlp call.
+-- Read it from yt-dlp's own answer, which ytdl_hook keeps in
+-- user-data/mpv/ytdl/json-subprocess-result for the file being played (set in
+-- on_load, so it is there at file-loaded; removed at end-file).
+-- Not from track-list: mpv 0.42's ytdl_hook skips every subtitle that needs
+-- one of yt-dlp's own downloaders, and live chat is one (protocol
+-- youtube_live_chat, youtube_live_chat_replay on a VOD), so it never becomes
+-- a track. The track scan stays as the fallback for when that property is
+-- missing. The id check skips an answer left over from an earlier video, as
+-- in sponsorblock.
+-- Note it must match the language, not merely "has subtitles": an ordinary
+-- video with captions has subtitles too.
+local function youtube_has_chat(p)
+    local id = p:match("[?&]v=([%w_-]+)") or p:match("youtu%.be/([%w_-]+)")
+    local res = mp.get_property_native("user-data/mpv/ytdl/json-subprocess-result")
+    if type(res) == "table" and res.status == 0
+            and type(res.stdout) == "string" and res.stdout ~= "" then
+        local j = utils.parse_json(res.stdout)
+        if type(j) == "table" and (not id or j.id == id) then
+            for _, key in ipairs({ "subtitles", "requested_subtitles" }) do
+                if type(j[key]) == "table" and j[key].live_chat ~= nil then
+                    return true
+                end
+            end
+            return false
+        end
+    end
     for _, t in ipairs(mp.get_property_native("track-list") or {}) do
         if t.type == "sub" and t.lang == "live_chat" then return true end
     end
@@ -677,7 +697,7 @@ local function detect_source()
     local p = mp.get_property("path") or ""
 
     if p:match("youtube%.com/watch") or p:match("youtu%.be/") then
-        if not youtube_has_chat() then return nil end
+        if not youtube_has_chat(p) then return nil end
         return { platform = "youtube", target = p }
     end
 
@@ -939,7 +959,7 @@ local function start_helper()
         if success and code == 0 then
             if read_pos == 0 and #msgs == 0 then
                 -- Exited without ever producing a line. detect_source() only
-                -- starts the helper when a live_chat track exists, so this is
+                -- starts the helper when yt-dlp lists live_chat, so this is
                 -- yt-dlp finding no chat after all -- say that, not "failed".
                 msg.warn("chat source exited without any message")
                 mp.osd_message(NO_CHAT_MSG, 2)
