@@ -24,8 +24,13 @@
 --      starting position and measures it (EBU R128). yt-dlp has already run
 --      for the video and mpv's ytdl hook leaves its answer in
 --      user-data/mpv/ytdl/json-subprocess-result, so the stream's address
---      costs nothing more. Five minutes of a YouTube stream take 0.2 to 2 s,
---      so this is done before the first sound or soon after it.
+--      costs nothing more. Five minutes of a YouTube stream take 0.2 to 3 s,
+--      often longer than the 0.2 to 1 s mpv needs to its first sound, and a
+--      song 10 dB over the target was heard that loud until then. So the
+--      loudness of what ffmpeg has read so far counts until it is done: up
+--      to the first sound whatever is there (12 to 42 s of the recording in
+--      16 starts), then once more at `quick` seconds. Only the full measure
+--      is kept.
 --   3. Measured while it plays. A live stream has nothing ahead to read, so
 --      a meter in the audio filter chain (ffmpeg's ebur128) measures what is
 --      played, and the gain follows once 10 s of sound are in, after that
@@ -33,6 +38,12 @@
 --      channel's result for next time. The same meter covers whatever 1 and
 --      2 have no answer for, and every added sound track (the views of POV
 --      mode), each on its own.
+--
+-- THE QUEUE: while a video plays, the next YouTube entry of the playlist is
+-- measured too, so it starts as a kept one. That takes a yt-dlp run of its
+-- own, with the options mpv's hook uses (the login included, YouTube refuses
+-- the sound stream without it) but never --mark-watched: a queued video that
+-- is never reached must not land in the watch history.
 --
 -- The meter sits before mpv applies `volume` and `volume-gain`, so neither
 -- changes what it reads (measured), and it leaves the sound as it is, 44.1
@@ -61,6 +72,8 @@ local o = {
     boost   = 12,    -- dB a quiet recording is raised at most
     cut     = 24,    -- dB a loud one is lowered at most
     seconds = 300,   -- sound measured ahead
+    quick   = 30,    -- sound read for the one correction before the full answer
+    queue   = true,  -- measure the next queued video while this one plays
 }
 options.read_options(o, "loudness")
 
@@ -83,7 +96,11 @@ local NEED       = 50    -- blocks of sound before the meter decides, 10 s
 local NEED_KEPT  = 150   -- 30 s when a kept result already set the gain
 local KEEP_LIVE  = 300   -- 60 s of sound before a measure while playing is kept
 local AHEAD_WAIT = 20    -- s before a measurement ahead is given up
+local ROUGH      = 3     -- s of sound read before the running answer counts at all
+local LOOK_DELAY = 3     -- s of playing, or after a queue change, before the next entry is measured
+local LOOK_WAIT  = 60    -- s before that is given up
 local HOLD       = 1     -- s a local file's start waits at most for its measurement
+local HOLD_FIRST = 0.5   -- s a stream's start waits at most for the running answer
 
 ------------------------------------------------------------------ files
 
@@ -158,20 +175,22 @@ mp.register_script_message("twitch-channel", function(login)
     twitch_next = (login ~= "" and login) or nil
 end)
 
+local function youtube_id(url)
+    if url:match("youtube%.com/watch") then
+        return url:match("[?&]v=([%w_%-]+)")
+    elseif url:match("youtube%.com/live/") then
+        return url:match("youtube%.com/live/([%w_%-]+)")
+    elseif url:match("youtube%.com/embed/") then
+        return url:match("youtube%.com/embed/([%w_%-]+)")
+    end
+    return url:match("^https?://youtu%.be/([%w_%-]+)")
+end
+
 local function identity()
     local path = mp.get_property("path") or ""
     if path == "" then return nil end
 
-    local id
-    if path:match("youtube%.com/watch") then
-        id = path:match("[?&]v=([%w_%-]+)")
-    elseif path:match("youtube%.com/live/") then
-        id = path:match("youtube%.com/live/([%w_%-]+)")
-    elseif path:match("youtube%.com/embed/") then
-        id = path:match("youtube%.com/embed/([%w_%-]+)")
-    else
-        id = path:match("^https?://youtu%.be/([%w_%-]+)")
-    end
+    local id = youtube_id(path)
     if id then return "yt:" .. id end
 
     local chan = twitch_login or mp.get_opt("twitch_channel")
@@ -283,6 +302,9 @@ end
 -- One state per sound: the file's own, and each added track by its id.
 --   fixed     the gain came from 1 or 2 above, the meter leaves it alone
 --   gain      the gain for this sound, nil while unknown
+--   read      seconds of it measured when the gain was last set before the
+--             first sound
+--   held      how long the start waited for that, in seconds
 --   kept      the gain came from a stored measure while playing
 --   hist/n    meter blocks by 0.1 dB, and how many
 local function new_state() return { hist = {}, n = 0 } end
@@ -296,6 +318,7 @@ local audible  = false
 local job      = nil
 local job_tmp  = nil
 local job_wait = nil
+local job_poll = nil    -- looks for the early answer while ffmpeg reads
 local tried    = false  -- measuring ahead was started or ruled out for this file
 local held     = nil    -- the on_preloaded hook, while the start waits for it
 local job_file = false  -- the running measurement reads a local file
@@ -304,6 +327,7 @@ local function release()
     if held then
         local h = held
         held = nil
+        own.held = own.held and mp.get_time() - own.held
         h:cont()
     end
 end
@@ -311,6 +335,7 @@ end
 local function stop_job()
     release()
     if job_wait then job_wait:kill(); job_wait = nil end
+    if job_poll then job_poll:kill(); job_poll = nil end
     if job then spawn.kill(job); job = nil end
     if job_tmp then os.remove(job_tmp); job_tmp = nil end
 end
@@ -349,10 +374,17 @@ local function follow_track()
     if g then set_gain(g, 0) end
 end
 
-local function decide(s, lufs, how)
+local function apply(s, lufs, secs)
     s.gain = gain_for(lufs)
-    if s == heard or (heard == nil and s == own) then set_gain(s.gain, audible and 1 or 0) end
-    log("%s  %s  %s", short(key), how, describe(lufs, s.gain))
+    if s == heard or (heard == nil and s == own) then
+        set_gain(s.gain, audible and (secs or 1) or 0)
+    end
+end
+
+local function decide(s, lufs, how, secs)
+    apply(s, lufs, secs)
+    log("%s  %s%s  %s", short(key), how, audible and ", sound already on" or "",
+        describe(lufs, s.gain))
 end
 
 ------------------------------------------------------------------ measuring ahead
@@ -398,6 +430,45 @@ local function start_position()
     return tonumber(s:match("^%+?(%d+%.?%d*)$") or "") or 0
 end
 
+-- ffmpeg on `src` from `pos`, what it prints going to `tmp`.
+-- done(lufs, status) gets nil when there is no usable answer.
+local function run_meter(src, pos, tmp, done)
+    local args = {
+        "ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info",
+        "-ss", string.format("%.3f", pos), "-t", tostring(o.seconds), "-i", src,
+        "-vn", "-sn", "-dn", "-af", "ebur128=framelog=info", "-f", "null", "-",
+    }
+    local started = spawn.start(args, { stderr = tmp, done = function(status)
+        local f = io.open(tmp, "r")
+        local text = f and f:read("*a") or ""
+        if f then f:close() end
+        os.remove(tmp)
+        local lufs = tonumber(text:match("Integrated loudness:%s*I:%s*(%-?[%d%.]+) LUFS") or "")
+        -- -70 is the gate itself: nothing but silence, or nothing read at all
+        if status ~= 0 or (lufs and lufs <= -69.9) then lufs = nil end
+        done(lufs, status)
+    end })
+    -- the file is there even when ffmpeg is not
+    if not started then os.remove(tmp) end
+    return started
+end
+
+-- The running answer: seconds read so far and their loudness. ffmpeg prints a
+-- line of about 160 bytes for every 0.1 s of sound.
+local function so_far(tmp)
+    local f = io.open(tmp, "r")
+    if not f then return nil end
+    local size = f:seek("end") or 0
+    f:seek("set", math.max(0, size - 1000))
+    local text = f:read("*a") or ""
+    f:close()
+    local t, lufs
+    for a, b in text:gmatch(" t:%s*([%d%.]+)[^\n]- I:%s*(%-?[%d%.]+) LUFS") do t, lufs = a, b end
+    return tonumber(t or ""), tonumber(lufs or "")
+end
+
+local look_soon   -- defined with the queue below
+
 local function measure_ahead()
     if tried then return end
     local file = nil
@@ -411,27 +482,18 @@ local function measure_ahead()
     job_file = file ~= nil
     local my_gen, pos = gen, start_position()
     local tmp = string.format("%s-%d.txt", TMP, my_gen)
-    local args = {
-        "ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info",
-        "-ss", string.format("%.3f", pos), "-t", tostring(o.seconds), "-i", src,
-        "-vn", "-sn", "-dn", "-af", "ebur128=framelog=quiet", "-f", "null", "-",
-    }
     local t0 = mp.get_time()
     job_tmp = tmp
-    job = spawn.start(args, { stderr = tmp, done = function(status)
+    job = run_meter(src, pos, tmp, function(lufs, status)
         job = nil
         if job_wait then job_wait:kill(); job_wait = nil end
-        local f = io.open(tmp, "r")
-        local text = f and f:read("*a") or ""
-        if f then f:close() end
-        os.remove(tmp)
+        if job_poll then job_poll:kill(); job_poll = nil end
         if job_tmp == tmp then job_tmp = nil end
         if my_gen ~= gen then return end
         -- the gain is set before this returns, so a held start begins with it
         mp.add_timeout(0, release)
-        local lufs = tonumber(text:match("Integrated loudness:%s*I:%s*(%-?[%d%.]+) LUFS") or "")
-        -- -70 is the gate itself: nothing but silence, or nothing read at all
-        if status ~= 0 or not lufs or lufs <= -69.9 then
+        look_soon()
+        if not lufs then
             log("%s  no answer ahead (exit %d), measuring while it plays", short(key), status)
             return
         end
@@ -439,7 +501,7 @@ local function measure_ahead()
         own.kept = false
         keep(key, lufs, "ahead")
         decide(own, lufs, string.format("ahead from %.0f s, took %.1f s", pos, mp.get_time() - t0))
-    end })
+    end)
     if not job then
         job_tmp = nil
         log("%s  ffmpeg did not start, measuring while it plays", short(key))
@@ -448,8 +510,142 @@ local function measure_ahead()
     job_wait = mp.add_timeout(AHEAD_WAIT, function()
         job_wait = nil
         stop_job()
+        look_soon()
         log("%s  no answer ahead in %d s, measuring while it plays", short(key), AHEAD_WAIT)
     end)
+    -- a local file is read in 0.1 s and its start waits for the full answer
+    if file then return end
+    job_poll = mp.add_periodic_timer(0.05, function()
+        local t, lufs = so_far(tmp)
+        if not t or not lufs or t < ROUGH or lufs <= -69.9 then return end
+        if t < o.quick then
+            -- nobody hears it move yet, or the sound was faster than the answer
+            if not audible or not own.gain then
+                own.read = t
+                apply(own, lufs, 0.2)
+                mp.add_timeout(0, release)
+            end
+            return
+        end
+        job_poll:kill()
+        job_poll = nil
+        if not audible then own.read = t end
+        decide(own, lufs, string.format("first %.0f s, took %.1f s", t, mp.get_time() - t0), 0.2)
+        mp.add_timeout(0, release)
+    end)
+end
+
+------------------------------------------------------------------ the queue
+
+local look       = nil   -- the entry being measured: key, tmp, job (ffmpeg), wait
+local look_timer = nil
+local looked     = {}    -- entries done or given up, so none is asked for twice
+
+-- yt-dlp is left to finish on its own and its answer ignored: it works on a
+-- copy of the browser's cookies, and killed in the middle it would leave that
+-- copy in /tmp. Its output file is gone from the directory either way.
+local function stop_look()
+    if look_timer then look_timer:kill(); look_timer = nil end
+    local l = look
+    if not l then return end
+    look = nil
+    looked[l.key] = nil
+    if l.wait then l.wait:kill() end
+    if l.job then spawn.kill(l.job) end
+    os.remove(l.tmp)
+end
+
+local function next_in_queue()
+    local pos   = mp.get_property_number("playlist-pos") or -1
+    local count = mp.get_property_number("playlist-count") or 0
+    if pos < 0 then return nil end
+    local n = pos + 1
+    if n >= count then
+        if mp.get_property("loop-playlist") == "no" then return nil end
+        n = 0
+    end
+    if n == pos then return nil end
+    local id = youtube_id(mp.get_property("playlist/" .. n .. "/filename") or "")
+    return id and "yt:" .. id, id
+end
+
+local function look_args(id)
+    -- native, the plain string comes with quotes around it
+    local ytdl = mp.get_property_native("user-data/mpv/ytdl/path")
+    if type(ytdl) ~= "string" or ytdl == "" then ytdl = "yt-dlp" end
+    local args = { ytdl, "--no-warnings" }
+    for param, arg in pairs(mp.get_property_native("options/ytdl-raw-options") or {}) do
+        args[#args + 1] = "--" .. param
+        if arg ~= "" or param == "proxy" then args[#args + 1] = arg end
+    end
+    -- the later one of two opposite options counts
+    for _, a in ipairs({ "--no-mark-watched", "--no-playlist", "--format", "ba",
+                         "--print", "%(live_status)s %(protocol)s %(url)s",
+                         "--", "https://www.youtube.com/watch?v=" .. id }) do
+        args[#args + 1] = a
+    end
+    return args
+end
+
+local function look_ahead()
+    look_timer = nil
+    if not o.queue or look or not loaded or not audible then return end
+    if job then look_soon() return end   -- the video that plays goes first
+    local k, id = next_in_queue()
+    if not k or k == key or looked[k] or load_kept(k) then return end
+    looked[k] = true
+
+    local l = { key = k, tmp = string.format("%s-next-%s.txt", TMP, id) }
+    local t0 = mp.get_time()
+    local function finish(lufs, why)
+        look = nil
+        if l.wait then l.wait:kill() end
+        os.remove(l.tmp)
+        if lufs then
+            keep(k, lufs, "ahead")
+            log("%s  next in the queue, took %.1f s  %.1f LUFS, gain %+.1f dB when it starts",
+                k, mp.get_time() - t0, lufs, gain_for(lufs))
+        else
+            log("%s  next in the queue, not measured: %s", k, why)
+        end
+        look_soon()   -- the queue may have changed meanwhile
+    end
+
+    local started = spawn.start(look_args(id), { stdout = l.tmp, done = function(status)
+        if look ~= l then return end
+        local live, protocol, url = (read_line(l.tmp) or ""):match("^(%S+) (%S+) (%S+)$")
+        if status ~= 0 or not url then
+            finish(nil, "yt-dlp exit " .. status)
+        elseif live == "is_live" or live == "is_upcoming" then
+            finish(nil, "a live stream")
+        elseif protocol ~= "https" and protocol ~= "http" then
+            finish(nil, "no plain sound stream")
+        else
+            l.job = run_meter(url, 0, l.tmp, function(lufs, st)
+                l.job = nil
+                if look == l then finish(lufs, "ffmpeg exit " .. st) end
+            end)
+            if not l.job then finish(nil, "ffmpeg did not start") end
+        end
+    end })
+    if not started then
+        os.remove(l.tmp)
+        log("%s  next in the queue, not measured: yt-dlp did not start", k)
+        return
+    end
+    look = l
+    l.wait = mp.add_timeout(LOOK_WAIT, function()
+        stop_look()
+        looked[k] = true
+        log("%s  next in the queue, not measured: no answer in %d s", k, LOOK_WAIT)
+    end)
+end
+
+-- Every seek, every answer and every change of the queue ends up here, so the
+-- last one in a row is the one that counts.
+look_soon = function()
+    if look_timer then look_timer:kill() end
+    look_timer = mp.add_timeout(LOOK_DELAY, look_ahead)
 end
 
 ------------------------------------------------------------------ the meter
@@ -539,6 +735,7 @@ mp.add_hook("on_load", 30, function()
 
     twitch_login, twitch_next = twitch_next, nil
     key = identity()
+    stop_look()
     if not key then return end
 
     local lufs, how = load_kept(key)
@@ -558,17 +755,18 @@ end)
 -- after on_load and the measurement starts here.
 --
 -- A local file waits here for its answer, at most HOLD: it starts playing
--- 0.01 s after this, before the 0.1 s its measurement takes. A stream does
--- not wait: mpv still needs about 0.4 s from here to its first sound and
--- the measurement of 0.2 to 2 s runs alongside, so waiting would make every
--- start later when a short glide is all it saves.
+-- 0.01 s after this, before the 0.1 s its measurement takes. A stream waits
+-- for the running answer only, at most HOLD_FIRST. Mostly that is here
+-- already; without the wait 3 of 8 starts beat it by about 0.1 s and began 8
+-- to 12 dB too loud. The full answer comes 1 to 3 s later, too long to wait.
 mp.add_hook("on_preloaded", 30, function(hook)
     if key and not own.fixed and not own.kept then measure_ahead() end
-    if not job or not job_file then return end
+    if not job or (own.gain and not job_file) then return end
     hook:defer()
     held = hook
+    own.held = mp.get_time()
     local my_gen = gen
-    mp.add_timeout(HOLD, function()
+    mp.add_timeout(job_file and HOLD or HOLD_FIRST, function()
         if gen == my_gen then release() end
     end)
 end)
@@ -579,7 +777,17 @@ mp.register_event("file-loaded", function()
 end)
 
 mp.register_event("playback-restart", function()
+    -- what a video still being measured started with
+    if not audible and job and not job_file then
+        log("%s  first sound after %.0f s read, waited %.2f s, gain %+.1f dB", short(key),
+            own.read or 0, own.held or 0, mp.get_property_number("volume-gain") or 0)
+    end
     audible = true
+    look_soon()
+end)
+
+mp.observe_property("playlist", "none", function()
+    if audible then look_soon() end
 end)
 
 mp.observe_property("aid", "native", function()
@@ -599,6 +807,7 @@ end
 mp.register_event("end-file", file_ends)
 mp.register_event("shutdown", function()
     file_ends()
+    stop_look()
     -- only a change still waiting: a player that does not own the level has none
     if vol_timer then write_volume() end
 end)

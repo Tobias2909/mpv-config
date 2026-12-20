@@ -32,8 +32,9 @@ tuning.
 * **Japanese chat in English** while it scrolls (Shift+F12). Video titles are translated too
 * **SponsorBlock** skips sponsors, self promotion and intros and marks every other segment on the
   seek bar. The server never learns which video is playing
-* **Even loudness** for every video. A YouTube video is measured ahead before its first sound, a
-  stream while it plays, and the volume keys set one level for all of them
+* **Even loudness** for every video. A YouTube video is measured ahead before its first sound, the
+  next one in a queue while the one before it still plays, a stream while it plays, and the volume
+  keys set one level for all of them
 * **Queue mode** (F9) makes browser clicks stack up into a looping playlist instead of
   replacing the video
 * **Several points of view** of one gaming session in one window, lined up by the voice chat
