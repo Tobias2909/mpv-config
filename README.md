@@ -25,7 +25,8 @@ tuning.
 * **Twitch through streamlink** with the ttvlol plugin, so stitched in ads are gone, titled with
   channel, stream title and category
 * **Live chat** from Twitch and YouTube, also replayed in step with a YouTube recording. Shown
-  beside the video or in a box that you drag, size and lock with the mouse (F10)
+  beside the video or in a box that you drag, size and lock with the mouse (F10). When a chat
+  cannot be loaded, it says why and F10 tries again
 * **Chat and subtitles per video**. Each one comes back the way it was left, off and hidden
   included, with the chat layout and the subtitle language picked for it
 * **Real emotes** from Twitch, 7TV, BTTV, FFZ and YouTube, animated

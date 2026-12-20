@@ -932,6 +932,7 @@ end
 
 local function start_helper()
     if helper or not source then return end
+    source.failed = nil
     local dir = os.getenv("XDG_RUNTIME_DIR") or "/tmp"
     path = string.format("%s/mpv-chat-%d.jsonl", dir, utils.getpid())
     os.remove(path)
@@ -953,9 +954,17 @@ local function start_helper()
     }, function(success, res, err)
         -- `helper` is nil'd/replaced when we abort on purpose (mode change or
         -- stream switch); anything but the live handle is not a real failure.
-        if h ~= helper or mode == "off" then return end
+        if h ~= helper then return end
         local detail = err or (res and res.error_string) or "?"
         local code   = res and res.status
+        -- The helper's last line says why it stopped: its own reason, or the
+        -- last line of a Python traceback.
+        local stderr = ""
+        for l in ((res and res.stderr) or ""):gmatch("[^\n]+") do stderr = l end
+        -- Lines poll() has not read yet count as chat: a whole VOD chat can
+        -- arrive and the helper exit between two polls.
+        local info = path and utils.file_info(path)
+        local got  = #msgs > 0 or (info and info.size > 0)
         -- A clean exit is NOT a failure. A YouTube VOD's replay chat is a
         -- FINITE download: yt-dlp fetches the whole live_chat.json, renames
         -- it and exits, so the helper reaches EOF and exits 0 -- minutes in,
@@ -965,24 +974,37 @@ local function start_helper()
         -- `helper` deliberately stays set: start_helper() bails on a non-nil
         -- handle, and letting a mode cycle restart it would reset the buffer
         -- and re-download the entire chat.
-        if success and code == 0 then
-            if read_pos == 0 and #msgs == 0 then
-                -- Exited without ever producing a line. detect_source() only
-                -- starts the helper when yt-dlp lists live_chat, so this is
-                -- yt-dlp finding no chat after all -- say that, not "failed".
-                msg.warn("chat source exited without any message")
-                mp.osd_message(NO_CHAT_MSG, 2)
-            else
+        if got then
+            if success and code == 0 then
                 msg.info("chat source finished, whole chat buffered")
+            else
+                -- Broke off after chat had come: what came stays on screen.
+                msg.error("chat source failed: " .. tostring(detail) ..
+                          " status=" .. tostring(code) .. " " .. stderr)
+                if mode ~= "off" then
+                    mp.osd_message("Chat source failed: " .. tostring(detail) ..
+                                   (stderr ~= "" and ("\n" .. stderr) or ""), 6)
+                end
             end
             return
         end
-        local stderr = res and res.stderr or ""
-        stderr = stderr:match("^[^\n]*") or ""
-        msg.error("chat source failed: " .. tostring(detail) ..
-                  " status=" .. tostring(code) .. " " .. stderr)
-        mp.osd_message("Chat source failed: " .. tostring(detail) ..
-                       (stderr ~= "" and ("\n" .. stderr) or ""), 6)
+        -- Nothing ever came, and the helper has already retried a YouTube
+        -- download several times. The panel says why instead of "connecting"
+        -- for ever, and with `helper` cleared the next F10 starts a new try.
+        local why
+        if success and code == 0 then
+            why = "the chat had no messages"
+        elseif stderr ~= "" then
+            why = stderr
+        else
+            why = "status " .. tostring(code) .. " " .. tostring(detail)
+        end
+        msg.warn("chat source gave up: " .. why)
+        if poll_timer then poll_timer:kill(); poll_timer = nil end
+        helper = nil
+        source.failed = why
+        dirty = true
+        if mode ~= "off" then render() end
     end)
     helper = h
 
@@ -1614,6 +1636,43 @@ local function draw_pill(g, vis, out)
     end
 end
 
+-- What the panel says before any chat has come: still connecting, or why the
+-- source gave up, word-wrapped to the panel, and that F10 tries again.
+-- Returned like render()'s rows: rows[1] is the bottom line.
+local function waiting_rows(cols)
+    local lines
+    if source.failed then
+        lines = {}
+        local line = ""
+        for word in ("chat failed: " .. source.failed):gmatch("%S+") do
+            local joined = (line == "") and word or (line .. " " .. word)
+            if uwidth(joined) <= cols then
+                line = joined
+            else
+                if line ~= "" then lines[#lines + 1] = line end
+                line = word
+                while uwidth(line) > cols do
+                    local head, tail = ucut(line, cols)
+                    lines[#lines + 1] = head
+                    line = tail
+                end
+            end
+        end
+        if line ~= "" then lines[#lines + 1] = line end
+        while #lines > 4 do table.remove(lines) end
+        lines[#lines + 1] = "F10 tries again"
+    else
+        lines = { "connecting to " .. source.platform,
+                  source.target:sub(1, 40) .. "..." }
+    end
+    local rows = {}
+    for k = #lines, 1, -1 do
+        rows[#rows + 1] = { ass = string.format("{\\i1\\c&HA0A0A0&}%s{\\i0}",
+                                                ass_escape(lines[k])), emotes = {} }
+    end
+    return rows
+end
+
 function render()
     dirty = false
     if not overlay then return end
@@ -1662,14 +1721,7 @@ function render()
         if glide and glide.to > scroll_most then glide.to = scroll_most end
     end
 
-    if #rows == 0 and source then
-        rows = {
-            { ass = string.format("{\\i1\\c&HA0A0A0&}%s...{\\i0}",
-                                  ass_escape(source.target:sub(1, 40))), emotes = {} },
-            { ass = string.format("{\\i1\\c&HA0A0A0&}connecting to %s{\\i0}",
-                                  ass_escape(source.platform)), emotes = {} },
-        }
-    end
+    if #rows == 0 and source then rows = waiting_rows(g.cols) end
 
     local vis = 1 - alpha / 255     -- how far chat is faded in
     local out = {}
@@ -1816,6 +1868,7 @@ function render()
                              scroll = math.floor(scroll + 0.5),
                              box = { box.x, box.y, box.w, box.h },
                              backdrop = backdrop, locked = locked,
+                             failed = (source and source.failed) or false,
                              chrome = math.floor(chrome * 100 + 0.5) / 100 })
 
     overlay.res_x, overlay.res_y = RES_X, RES_Y
@@ -1894,6 +1947,14 @@ local function toggle()
     if not source then source = detect_source() end
     if not source then
         mp.osd_message(NO_CHAT_MSG, 2)
+        return
+    end
+    -- Chat that gave up: F10 tries again, in the layout it is shown in.
+    if source.failed and mode ~= "off" then
+        start_helper()
+        mp.osd_message("Chat: trying again", 1.5)
+        dirty = true
+        render()
         return
     end
     local i = 1

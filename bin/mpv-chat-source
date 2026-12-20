@@ -69,11 +69,13 @@ class Sink:
 
     def __init__(self, path):
         self.f = open(path, "a", encoding="utf-8", buffering=1)
+        self.count = 0
 
     def emit(self, user, text, color=None, t=None, e=None, w=None):
         text = _CTRL.sub("", text).strip()
         if not text:
             return
+        self.count += 1
         # `w` = the wall clock the message belongs to, which chat_overlay.lua
         # maps onto a playback position (so chat freezes while the video is
         # paused and resumes exactly as far behind live as the video is).
@@ -446,25 +448,97 @@ def _sweep_stale_tmpdirs():
         shutil.rmtree(os.path.join(root, name), ignore_errors=True)
 
 
-def run_youtube(url, sink):
-    _sweep_stale_tmpdirs()
+# One line per chat download: how it ended, and yt-dlp's own words when it
+# did not. mpv starts this helper with no terminal and keeps none of its
+# output, so without this file a failed download leaves no trace at all.
+LOG_PATH = os.path.join(os.environ.get("XDG_STATE_HOME")
+                        or os.path.expanduser("~/.local/state"),
+                        "mpv", "chat-source.log")
+LOG_MAX = 256 * 1024          # past this, only the newer half is kept
+
+
+def log(text):
+    try:
+        os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > LOG_MAX:
+            with open(LOG_PATH, "rb") as f:
+                f.seek(-(LOG_MAX // 2), os.SEEK_END)
+                tail = f.read()
+            with open(LOG_PATH, "wb") as f:
+                f.write(tail[tail.find(b"\n") + 1:])
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write("%s  %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), text))
+    except OSError:
+        pass
+
+
+def _lines(text):
+    return [l.strip() for l in text.replace("\r", "\n").split("\n")
+            if l.strip()]
+
+
+def _yt_reason(err_text, out_text, status):
+    """yt-dlp's last ERROR line, else the last thing it reported doing: a
+    video without chat ends on "[info] There are no subtitles for the
+    requested languages", on stdout and with status 0."""
+    err, out = _lines(err_text), _lines(out_text)
+    errors = [l for l in err if l.startswith("ERROR:")]
+    for lines in (errors, out, err):
+        if lines:
+            return lines[-1]
+    return "yt-dlp ended with status %s and said nothing" % status
+
+
+def _short(reason):
+    """The part of a yt-dlp message that fits a chat panel: no "ERROR:", no
+    "[youtube] <id>:", no "(caused by ...)", first sentence only."""
+    s = re.sub(r"^(ERROR|WARNING):\s*", "", reason)
+    s = re.sub(r"^\[[^\]]+\]\s*(?:[\w-]+:\s*)?", "", s)
+    s = s.split(" (caused by", 1)[0]
+    s = s.split(". ", 1)[0].rstrip(".")
+    return s[:120] or "no chat came"
+
+
+def _tail(name, size=65536):
+    try:
+        with open(name, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - size))
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _yt_attempt(url, sink):
+    """Run yt-dlp once and feed its chat file to the sink while it grows.
+
+    Returns (made_file, status, reason): whether yt-dlp ever wrote a chat
+    file, its exit status, and its own words for how it ended.
+    """
     tmpdir = tempfile.mkdtemp(prefix="%s%d-" % (TMP_PREFIX, os.getpid()))
     base = os.path.join(tmpdir, "c")
-    cmd = ["yt-dlp", "--no-warnings", "--skip-download",
+    errpath = os.path.join(tmpdir, "err")
+    outpath = os.path.join(tmpdir, "out")
+    cmd = ["yt-dlp", "--no-progress", "--skip-download",
            "--write-subs", "--sub-langs", "live_chat", "-o", base, url]
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
+    with open(errpath, "wb") as err, open(outpath, "wb") as out:
+        proc = subprocess.Popen(cmd, stdout=out, stderr=err)
     part, done = base + ".live_chat.json.part", base + ".live_chat.json"
     fh = None
     pending = ""
+    reason = ""
     try:
         while not _stop:
+            # Asked BEFORE reading: once yt-dlp has exited, the read below is
+            # sure to get everything it wrote, so stopping on an empty read
+            # loses nothing.
+            exited = proc.poll() is not None
             if fh is None:
                 src = part if os.path.exists(part) else (
                     done if os.path.exists(done) else None)
                 if src is None:
-                    if proc.poll() is not None:
-                        return
+                    if exited:
+                        break
                     time.sleep(0.4)
                     continue
                 fh = open(src, "r", encoding="utf-8", errors="replace")
@@ -487,10 +561,8 @@ def run_youtube(url, sink):
             # a remembered offset (the previous approach) re-read the file from
             # a stale position over and over -- 1823 real messages came out as
             # 2.5 million duplicates.
-            if proc.poll() is not None:
-                if not fh.read():
-                    return
-                continue
+            if exited:
+                break
             time.sleep(0.3)
     finally:
         try:
@@ -506,12 +578,51 @@ def run_youtube(url, sink):
                 fh.close()
             except Exception:
                 pass
+        reason = _yt_reason(_tail(errpath), _tail(outpath), proc.returncode)
         # yt-dlp's live_chat.json is a raw copy of the chat and it is BIG (one
         # VOD measured 66 MB), /tmp is tmpfs, and every run made its own
         # mkdtemp -- so each played VOD leaked that much RAM until reboot.
         # Nothing needs it after this point: the messages were already parsed
         # into the sink's jsonl.
         shutil.rmtree(tmpdir, ignore_errors=True)
+    return fh is not None, proc.returncode, reason
+
+
+# Seconds to wait before each try. A download that never starts is retried:
+# one yt-dlp run that got no chat file was seen to work again minutes later
+# with the very same command. A download that started and then broke is not
+# retried, because a new one starts the chat over and every message would
+# come twice.
+YT_WAITS = (0, 5, 15, 45)
+
+
+def run_youtube(url, sink):
+    _sweep_stale_tmpdirs()
+    m = re.search(r"(?:[?&]v=|youtu\.be/)([\w-]+)", url)
+    name = "yt:" + m.group(1) if m else url
+    reason = ""
+    for n, wait in enumerate(YT_WAITS, 1):
+        until = time.time() + wait
+        while not _stop and time.time() < until:
+            time.sleep(0.2)
+        if _stop:
+            return
+        made, status, reason = _yt_attempt(url, sink)
+        if _stop:
+            return
+        if made:
+            how = "" if n == 1 else ", on try %d" % n
+            if status:
+                log("%s  chat broke off after %d messages%s, yt-dlp status "
+                    "%s: %s" % (name, sink.count, how, status, reason))
+            else:
+                log("%s  chat done, %d messages%s" % (name, sink.count, how))
+            return
+        log("%s  try %d of %d got no chat, yt-dlp status %s: %s"
+            % (name, n, len(YT_WAITS), status, reason))
+    # The overlay shows this line in the chat panel.
+    print(_short(reason), file=sys.stderr, flush=True)
+    sys.exit(3)
 
 
 def main():
