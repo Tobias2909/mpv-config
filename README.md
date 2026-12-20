@@ -26,6 +26,8 @@ tuning.
   channel, stream title and category
 * **Live chat** from Twitch and YouTube, also replayed in step with a YouTube recording. Shown
   beside the video or in a box that you drag, size and lock with the mouse (F10)
+* **Chat and subtitles per video**. Each one comes back the way it was left, off and hidden
+  included, with the chat layout and the subtitle language picked for it
 * **Real emotes** from Twitch, 7TV, BTTV, FFZ and YouTube, animated
 * **Japanese to English subtitles** recognised and translated locally on the GPU, ahead of the
   playback position (F12)

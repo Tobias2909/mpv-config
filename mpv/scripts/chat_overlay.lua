@@ -18,6 +18,10 @@ local mp    = require 'mp'
 local msg   = require 'mp.msg'
 local utils = require 'mp.utils'
 
+package.path = mp.command_native({ "expand-path", "~~/script-modules/?.lua" })
+               .. ";" .. package.path
+local per_video = require 'per_video'
+
 -------------------------------------------------------------------- tunables
 
 -- Column width differs per layout: "beside" also shrinks the video by this
@@ -248,6 +252,11 @@ local MODES = { "off", "beside", "over" }
 -- What a chat-capable file opens in when the PREVIOUS file had no chat.
 -- Stream -> stream deliberately keeps the current layout instead.
 local DEFAULT_MODE = "over"
+-- A YouTube video comes back in the layout it was left in, "off" included.
+-- `free` is the layout for everything without one: the last one picked by
+-- hand, so a layout remembered for one video does not reach the next. Twitch
+-- has none to remember, its streams are new every time.
+local layouts = { store = per_video.store("chat"), free = DEFAULT_MODE }
 local NO_CHAT_MSG  = "No chat for this video"
 local mode  = "off"
 -- Geometry to use while fading OUT. `mode` is already "off" during the fade,
@@ -1872,6 +1881,14 @@ local function apply_mode(announce)
     mp.set_property_native("user-data/chat_mode", mode)
 end
 
+-- A layout picked by hand: it belongs to this video and goes on to the next.
+local function pick_mode(m)
+    mode = m
+    layouts.free = m
+    layouts.store.set(per_video.key(), m)
+    apply_mode()
+end
+
 local function toggle()
     -- A file with no chat must not cycle modes at all, just say so.
     if not source then source = detect_source() end
@@ -1881,8 +1898,7 @@ local function toggle()
     end
     local i = 1
     for k, v in ipairs(MODES) do if v == mode then i = k end end
-    mode = MODES[(i % #MODES) + 1]
-    apply_mode()
+    pick_mode(MODES[(i % #MODES) + 1])
 end
 
 ------------------------------------------------------------- the box by hand
@@ -2246,8 +2262,7 @@ local function on_up()
     if not was or zone_at(mouse_x, mouse_y) ~= was then return end
     if was == "close" then
         -- The close mark: the picture without chat, as F10 to "off".
-        mode = "off"
-        apply_mode()
+        pick_mode("off")
     else
         follow()
     end
@@ -2322,7 +2337,8 @@ box_by_hand()
 ------------------------------------------------------------------- wiring
 
 -- Chat state follows the FILE, not whatever the user last pressed:
---   stream / VOD  -> always opens in "over", regardless of the previous file
+--   stream / VOD  -> the layout this video was left in, else the one of the
+--                    stream before, else "over"
 --   plain video   -> chat switches itself off
 -- stop_helper() runs unconditionally because the "off" branch of apply_mode()
 -- deliberately keeps the helper alive across a mode cycle, so a previous
@@ -2334,17 +2350,27 @@ mp.register_event("file-loaded", function()
     -- handler because detect_source runs again later, from the chat key and
     -- from a seek, long after the title it used to read has been replaced.
     twitch_login, twitch_next = twitch_next, nil
-    local had_chat = (source ~= nil)
     source = detect_source()
     if source then
-        -- DEFAULT_MODE only when arriving from something that had no chat.
         -- Going stream -> stream keeps the layout the user chose, so switching
-        -- channels while in "beside" stays in "beside".
-        if not had_chat then mode = DEFAULT_MODE end
+        -- channels while in "beside" stays in "beside". Kept for this video as
+        -- well, so one that ran without chat comes back without it. The
+        -- default is not, or it would win over a later choice.
+        local key  = per_video.key()
+        local left = layouts.store.get(key)
+        if left ~= "off" and left ~= "beside" and left ~= "over" then
+            left = nil
+            if layouts.free ~= DEFAULT_MODE then layouts.store.set(key, layouts.free) end
+        end
+        mode = left or layouts.free
         apply_mode(mode ~= "off")
-    elseif mode ~= "off" then
-        mode = "off"
-        apply_mode(false)
+    else
+        -- DEFAULT_MODE again for whatever comes after something without chat.
+        layouts.free = DEFAULT_MODE
+        if mode ~= "off" then
+            mode = "off"
+            apply_mode(false)
+        end
     end
 end)
 
