@@ -8,8 +8,8 @@
 --
 -- OFF BY DEFAULT, deliberately. Nothing is downloaded, no model is loaded and
 -- no GPU work happens until the key is pressed. The only thing that runs by
--- itself is the language probe, which is a metadata lookup with no audio and
--- no GPU.
+-- itself is the language probe, and that only reads what yt-dlp said about the
+-- video when mpv opened it.
 --
 -- WHY A NATIVE SUBTITLE TRACK RATHER THAN AN OSD OVERLAY. The chat overlay's
 -- "beside" mode shrinks the video with video-margin-ratio-right. Subtitles
@@ -29,6 +29,11 @@ local mp      = require "mp"
 local msg     = require "mp.msg"
 local utils   = require "mp.utils"
 local options = require "mp.options"
+
+package.path = mp.command_native({ "expand-path", "~~/script-modules/?.lua" })
+               .. ";" .. package.path
+local spawn = require "spawn"
+local video = require "video"
 
 local o = {
     -- run the language probe on every youtube file
@@ -62,14 +67,10 @@ local o = {
     audio_cache_days = 7,
     -- seconds of audio per transcription pass
     chunk = 120,
-    -- never hand the recogniser less audio than this. A short clip is where it
-    -- invents closing lines, and clip length is not a free choice: it is
-    -- whatever gap is left to fill, and seeking leaves small ones
-    -- Never do less work than this in one pass. The gap left to fill at the
-    -- leading edge of the window is whatever playback has just uncovered, a
-    -- second or two, and transcribing that on its own made the worker
-    -- recognise the same speech again and again with slightly different
-    -- boundaries.
+    -- never hand the recogniser less audio than this. The gap left to fill is
+    -- whatever playback has just uncovered, a second or two, or what seeking
+    -- left. A clip that short is where it invents closing lines, and where it
+    -- recognises the same speech again and again with other boundaries
     min_clip = 120,
     -- Already covered audio handed to the recogniser before the gap, as a
     -- running start, so no sentence is cut at a cold clip boundary.
@@ -127,44 +128,12 @@ local STATE_DIR = (os.getenv("XDG_STATE_HOME")
                    or ((os.getenv("HOME") or ".") .. "/.local/state"))
                   .. "/mpv/translate-subs"
 
+local WORKER_ERR = string.format("%s/mpv-translate-%d.err",
+                                 os.getenv("XDG_RUNTIME_DIR") or "/tmp", utils.getpid())
+
 local eligible   = nil   -- probe result for the current file
-local probe_job  = nil
 local job        = nil   -- running worker, see start()
 local timer      = nil
-
------------------------------------------------------------------- identity
-
--- Same keying as the per-file volume store: the video id alone, so the same
--- video opened directly and out of a playlist share one cache entry.
-local function identity()
-    local path = mp.get_property("path") or ""
-    if path == "" then return nil end
-    local id = path:match("[?&]v=([%w_%-]+)")
-             or path:match("youtube%.com/live/([%w_%-]+)")
-             or path:match("youtube%.com/embed/([%w_%-]+)")
-             or path:match("^https?://youtu%.be/([%w_%-]+)")
-    if id then return "yt:" .. id, path end
-    return nil
-end
-
-local function is_youtube()
-    local p = mp.get_property("path") or ""
-    return p:match("youtube%.com/") ~= nil or p:match("youtu%.be/") ~= nil
-end
-
--- mpv started from the browser handoff inherits the browser's environment,
--- whose PATH does not contain ~/.local/bin. Resolve by absolute path first;
--- testing from a login shell hides this completely.
-local function helper_cmd()
-    local home = os.getenv("HOME") or ""
-    for _, cand in ipairs({ home .. "/mpv-config/bin/mpv-translate-source",
-                            home .. "/.local/bin/mpv-translate-source",
-                            "/usr/local/bin/mpv-translate-source" }) do
-        local info = utils.file_info(cand)
-        if info and info.is_file then return cand end
-    end
-    return "mpv-translate-source"
-end
 
 local function read_file(path)
     local f = io.open(path, "r")
@@ -176,41 +145,37 @@ end
 
 --------------------------------------------------------------------- probe
 
+-- Is the ORIGINAL speech Japanese?
+--
+-- The `language` field is not trustworthy: a Japanese video on an English
+-- branded channel reports `en-US`. What YouTube does tell reliably is which
+-- language its own speech recognition ran in, which yt-dlp gives as the single
+-- `<lang>-orig` key of automatic_captions. That key was right on a video whose
+-- `language` was wrong, and Whisper's own audio check agreed with it.
+local function japanese(j)
+    local function main_part(lang) return lang:match("^[^-]*") end
+    for name in pairs(j.automatic_captions or {}) do
+        local lang = name:match("^(.*)%-orig$")
+        if lang then return main_part(lang) == "ja", "automatic_captions:" .. name end
+    end
+    for name in pairs(j.subtitles or {}) do
+        if main_part(name) == "ja" then return true, "subtitles:" .. name end
+    end
+    local lang = type(j.language) == "string" and j.language or "none"
+    return main_part(lang) == "ja", "language:" .. lang
+end
+
 local function probe_file()
     eligible = nil
-    if probe_job then
-        mp.abort_async_command(probe_job)
-        probe_job = nil
+    if not o.probe or not video.youtube_id(mp.get_property("path")) then return end
+    local j = video.answer()
+    if not j then return end
+    local why
+    eligible, why = japanese(j)
+    msg.info("language probe: japanese=" .. tostring(eligible) .. " (" .. why .. ")")
+    if eligible and o.announce then
+        mp.osd_message("Japanese detected. Press the translate key for English subtitles.", 4)
     end
-    if not o.probe or not is_youtube() then return end
-
-    local key, url = identity()
-    if not key then return end
-
-    local h
-    h = mp.command_native_async({
-        name = "subprocess",
-        args = { helper_cmd(), "--detect", url },
-        playback_only = false,
-        capture_stdout = true,
-        capture_stderr = true,
-    }, function(success, res)
-        if h ~= probe_job then return end   -- a newer file superseded us
-        probe_job = nil
-        if not success or not res or res.status ~= 0 then
-            msg.warn("language probe failed")
-            return
-        end
-        local ok, data = pcall(utils.parse_json, res.stdout or "")
-        if not ok or type(data) ~= "table" then return end
-        eligible = data.japanese == true
-        msg.info("language probe: japanese=" .. tostring(eligible) ..
-                 " (" .. tostring(data.reason) .. ")")
-        if eligible and o.announce and not job then
-            mp.osd_message("Japanese detected. Press the translate key for English subtitles.", 4)
-        end
-    end)
-    probe_job = h
 end
 
 ------------------------------------------------------------------- worker
@@ -264,16 +229,20 @@ end
 -- and never touches the video. The subtitle worker wins when both have one,
 -- which costs nothing, since both translate the same line with the same model.
 --
--- TWO THINGS HAVE TO BE REMEMBERED, not one:
---   * what the option held BEFORE, because it is not always empty. A Twitch
---     session starts mpv with a global force-media-title, and the chat
---     overlay reads the channel name back out of it, so clearing it blindly
---     on a file load would disconnect that chat.
---   * what the title LOOKED like, because setting the option back to an empty
---     string does not restore the displayed title of the file that is already
---     playing. mpv keeps showing the forced value until the next file loads,
---     so switching off mid file has to write the original string back.
-local title = { applied = false, shown = nil, before = nil, original = nil }
+-- The option is set for this file alone, so mpv puts back what was there when the
+-- file ends. Set for good, the title of one video would stay on the next, since
+-- mpv's ytdl hook names a video only while the option is empty.
+--
+-- Switched off in the middle of a file, the title it had before is written over
+-- it: mpv keeps showing the last forced one when the option is merely emptied.
+--
+-- `open` is true from file-loaded until the file is closed. Outside of that
+-- nothing is set: the title still known then is the one of the file before.
+local title = { open = false, applied = false, shown = nil, original = nil }
+
+local function force_title(text)
+    mp.set_property("file-local-options/force-media-title", text)
+end
 
 -- The english title to show right now, or nil when there is none.
 local function want_title()
@@ -289,37 +258,29 @@ local function want_title()
 end
 
 local function refresh_title()
+    if not title.open then return end
     local en = want_title()
     if en then
         if not title.applied then
-            title.before = mp.get_property("force-media-title") or ""
             title.original = mp.get_property("media-title") or ""
             title.applied = true
             mp.osd_message("Title: " .. en, 4)
         end
         if title.shown ~= en then
-            mp.set_property("force-media-title", en)
+            force_title(en)
             title.shown = en
         end
     elseif title.applied then
-        mp.set_property("force-media-title", title.original or "")
+        force_title(title.original or "")
         title.applied, title.shown = false, nil
     end
-end
-
--- On a file load an empty value IS honoured, so this is where the override is
--- really dropped -- back to whatever was there before it, not to empty.
-local function release_title()
-    if title.applied then
-        mp.set_property("force-media-title", title.before or "")
-    end
-    title.applied, title.shown, title.before, title.original = false, nil, nil, nil
 end
 
 local function stop(quiet)
     if timer then timer:kill() timer = nil end
     if job then
-        if job.handle then mp.abort_async_command(job.handle) end
+        if job.handle then spawn.kill(job.handle) end
+        os.remove(WORKER_ERR)
 
         -- Drop the cached audio once the video has been watched through. This
         -- has to happen here rather than in the worker: the worker is aborted
@@ -424,17 +385,19 @@ local function poll()
 end
 
 local function start()
-    local key, url = identity()
-    if not key then
+    local url = mp.get_property("path")
+    local id  = video.youtube_id(url)
+    if not id then
         mp.osd_message("Translation works on YouTube videos only", 3)
         return
     end
 
-    utils.subprocess({ args = { "mkdir", "-p", STATE_DIR }, cancellable = false })
+    spawn.wait({ "mkdir", "-p", STATE_DIR })
 
-    local slug = key:gsub("[^%w]", "_")
+    -- The id alone, so the same video opened directly and out of a playlist
+    -- share one set of files.
+    local slug = ("yt:" .. id):gsub("[^%w]", "_")
     job = {
-        key = key,
         srt = STATE_DIR .. "/" .. slug .. ".srt",
         pos = STATE_DIR .. "/" .. slug .. ".pos",
         added = false, size = -1, cues = 0, state = "starting",
@@ -448,7 +411,7 @@ local function start()
     local f = io.open(job.pos, "w")
     if f then f:write(string.format("%.3f", pos)) f:close() end
 
-    local args = { helper_cmd(), url,
+    local args = { spawn.helper("mpv-translate-source"), url,
                    "--out", job.srt,
                    "--pos-file", job.pos,
                    "--parent-pid", tostring(utils.getpid()),
@@ -478,41 +441,29 @@ local function start()
         table.insert(args, "--glossary")
         table.insert(args, o.glossary)
     end
-    if o.filter_english == "off" then
-        table.insert(args, "--latin-threshold")
-        table.insert(args, "2")          -- unreachable ratio, nothing suppressed
-    else
-        table.insert(args, "--latin-threshold")
-        table.insert(args, tostring(o.latin_threshold))
-    end
+    table.insert(args, "--latin-threshold")
+    -- 2 is a share no line can reach, so nothing is suppressed
+    table.insert(args, o.filter_english == "off" and "2" or tostring(o.latin_threshold))
 
-    msg.info("starting translate worker for " .. key)
+    msg.info("starting translate worker for " .. id)
     mp.osd_message("Preparing English subtitles...", 3)
 
-    local h
-    h = mp.command_native_async({
-        name = "subprocess",
-        args = args,
-        playback_only = false,
-        capture_stdout = false,
-        capture_stderr = true,
-    }, function(success, res, err)
-        -- The handle is replaced or aborted on purpose when stopping or when
-        -- the file changes; only the live handle reports a real failure.
-        if not job or h ~= job.handle then return end
-        local code = res and res.status
-        if success and code == 0 then
+    -- Its last line says why it stopped, when it did not stop by itself.
+    job.handle = spawn.start(args, { stderr = WORKER_ERR, done = function(code)
+        local stderr = spawn.last_line(WORKER_ERR)
+        if code == 0 then
             msg.info("translate worker finished")
             return
         end
-        local detail = err or (res and res.error_string) or "?"
-        local stderr = (res and res.stderr or ""):match("([^\n]*)\n?$") or ""
-        msg.error("translate worker failed: " .. tostring(detail) ..
-                  " status=" .. tostring(code) .. " " .. stderr)
-        mp.osd_message("Translation failed: " .. tostring(detail) ..
-                       (stderr ~= "" and ("\n" .. stderr) or ""), 6)
-    end)
-    job.handle = h
+        msg.error("translate worker failed: status " .. code .. " " .. stderr)
+        mp.osd_message("Translation failed: " ..
+                       (stderr ~= "" and stderr or "status " .. code), 6)
+    end })
+    if not job.handle then
+        stop(true)
+        mp.osd_message("Translation did not start", 6)
+        return
+    end
 
     publish()
     timer = mp.add_periodic_timer(o.poll, poll)
@@ -532,16 +483,17 @@ end
 --------------------------------------------------------------------- events
 
 mp.register_event("file-loaded", function()
-    stop(true)
-    release_title()
+    title = { open = true, applied = false }
     probe_file()
 end)
 
+-- A hook, because mpv waits for it: an event could still be on its way here
+-- while the next file already opens. mpv takes the title back by itself.
+mp.add_hook("on_unload", 50, function() title.open = false end)
+
 -- The chat translator publishes a title of its own when it runs without
 -- subtitles. One way read, exactly like the sheet reads this script.
-mp.observe_property("user-data/chat_translate", "native", function()
-    refresh_title()
-end)
+mp.observe_property("user-data/chat_translate", "native", refresh_title)
 
 mp.register_event("end-file", function() stop(true) end)
 mp.register_event("shutdown", function() stop(true) end)

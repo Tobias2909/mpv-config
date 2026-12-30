@@ -64,9 +64,7 @@ import argparse          # noqa: E402
 import fcntl             # noqa: E402
 import json              # noqa: E402
 import re                # noqa: E402
-import shutil            # noqa: E402
 import subprocess        # noqa: E402
-import tempfile          # noqa: E402
 import time              # noqa: E402
 import unicodedata       # noqa: E402
 
@@ -86,17 +84,6 @@ def yt_dlp(*args, progress=False):
     return base + list(args)
 
 
-def video_id(url):
-    for pat in (r"[?&]v=([\w-]{6,})",
-                r"youtube\.com/live/([\w-]{6,})",
-                r"youtube\.com/embed/([\w-]{6,})",
-                r"youtu\.be/([\w-]{6,})"):
-        m = re.search(pat, url)
-        if m:
-            return m.group(1)
-    return None
-
-
 def probe(url):
     out = subprocess.run(yt_dlp("-J", "--skip-download", url),
                          capture_output=True, text=True)
@@ -105,33 +92,7 @@ def probe(url):
     return json.loads(out.stdout)
 
 
-# ------------------------------------------------------- language detection
-
-def detect(meta):
-    """Is the ORIGINAL speech Japanese?
-
-    The `language` field is not trustworthy: a Japanese video on an
-    English-branded channel reports `en-US`. What YouTube does tell us reliably
-    is which language its own ASR ran in -- yt-dlp exposes that as the single
-    `<lang>-orig` key in automatic_captions. That key was correct on a video
-    whose `language` field was wrong, and Whisper's own audio LID agreed with
-    it at p=0,96-0,98.
-    """
-    auto = meta.get("automatic_captions") or {}
-    orig = [k for k in auto if k.endswith("-orig")]
-    if orig:
-        lang = orig[0][:-len("-orig")]
-        return lang.split("-")[0] == "ja", "automatic_captions:%s" % orig[0]
-
-    subs = meta.get("subtitles") or {}
-    if any(k.split("-")[0] == "ja" for k in subs):
-        return True, "subtitles:ja"
-
-    lang = (meta.get("language") or "")
-    if lang.split("-")[0] == "ja":
-        return True, "language:%s" % lang
-    return False, "language:%s" % (lang or "none")
-
+# ------------------------------------------------------------- audio track
 
 def original_audio_format(meta):
     """Pick the ORIGINAL audio track, never a dub.
@@ -415,9 +376,10 @@ def translate_title(mt, title, glossary):
 def srt_time(sec):
     if sec < 0:
         sec = 0.0
-    h, rem = divmod(sec, 3600)
-    m, s = divmod(rem, 60)
-    return "%02d:%02d:%02d,%03d" % (h, m, int(s), round((s - int(s)) * 1000))
+    s, ms = divmod(round(sec * 1000), 1000)
+    m, s = divmod(s, 60)
+    h, m = divmod(m, 60)
+    return "%02d:%02d:%02d,%03d" % (h, m, s, ms)
 
 
 class SrtFile:
@@ -1319,9 +1281,7 @@ def _emit(srt, mt, batch, glossary=(), split=True, max_cue=7.0, min_cue=1.0,
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("url")
-    ap.add_argument("--detect", action="store_true",
-                    help="print JSON saying whether the original speech is Japanese")
-    ap.add_argument("--out", help="SRT path to write (run mode)")
+    ap.add_argument("--out", required=True, help="SRT path to write")
     ap.add_argument("--pos-file", default="", help="file the player writes time-pos into")
     ap.add_argument("--parent-pid", type=int, default=0,
                     help="exit when this process is gone, so a killed player\ncannot leave the gpu working on nothing")
@@ -1388,19 +1348,6 @@ def main():
                          "status file, for the player to show")
     opts = ap.parse_args()
 
-    if opts.detect:
-        try:
-            meta = probe(opts.url)
-            ja, why = detect(meta)
-            print(json.dumps({"japanese": ja, "reason": why,
-                              "video_id": video_id(opts.url) or meta.get("id"),
-                              "duration": meta.get("duration")}))
-        except Exception as e:
-            print(json.dumps({"japanese": False, "reason": "error", "error": str(e)}))
-        return 0
-
-    if not opts.out:
-        ap.error("--out is required unless --detect is given")
     run(opts)
     return 0
 
