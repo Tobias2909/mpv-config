@@ -140,6 +140,10 @@ if ((QUEUE == 0)) &&
         CLICKED_VID="${BASH_REMATCH[1]}"
     fi
 fi
+# And without the list= in its address. mpv names the resume file after the
+# exact address, so the same video would have one place saved with its list
+# and another without.
+((QUEUE)) && [[ "$URL" =~ ^https?://([^/]+\.)?youtube\.com/watch ]] && URL="${URL%%&list=*}"
 
 # Normalize the running instance's ytdl-raw-options for this load. Per-file
 # loadfile options can't carry two list items (comma is the option separator),
@@ -192,13 +196,9 @@ if is_alive; then
     # queued entry starts playing instead of waiting for a manual next.
     FLAGS=replace
     ((QUEUE)) && FLAGS=append-play
-    # ALWAYS send force-media-title, even empty. A Twitch URL starts mpv with
-    # --force-media-title=twitch.tv/<chan> as a GLOBAL option (see fresh-launch
-    # branch below), and that value otherwise survives every later file in the
-    # session -- so a YouTube video handed to a Twitch-started instance kept
-    # showing the channel name as its title. An empty per-file value resets it
-    # to the real title (verified: global "twitch.tv/FAKE" -> per-file
-    # "force-media-title=" -> media-title reads "clip.mp4").
+    # Per file, like the one a fresh player gets below, and sent even when it
+    # is empty, so a title set globally from anywhere else cannot stay on a
+    # video it does not belong to.
     # mpv's per-file option list is comma separated and a stream title is
     # free to contain commas, so the value goes through mpv's own fixed length
     # quoting. The length is in BYTES, which is not what ${#TITLE} counts once
@@ -246,9 +246,13 @@ EXTRA=()
 # Same channel name, for an instance that does not exist yet. Appended rather
 # than set, so it cannot drop a script option that came from a config file.
 [[ -n "$TWITCH_LOGIN" ]] && EXTRA+=(--script-opts-append=twitch_channel=$TWITCH_LOGIN)
-if [[ -n "$TITLE" ]]; then
-    setsid mpv --input-ipc-server="$SOCK" --force-media-title="$TITLE" "${EXTRA[@]}" -- "$URL" \
-        >/dev/null 2>&1 &
+# The title belongs to this one file, which is what --{ and --} say. As an
+# ordinary option it would stay for the whole session, on every video that
+# something else puts in the playlist without a title of its own. Nothing can
+# end the options inside the braces, so an address must not look like one.
+if [[ -n "$TITLE" && "$URL" != -* ]]; then
+    setsid mpv --input-ipc-server="$SOCK" "${EXTRA[@]}" \
+        --{ --force-media-title="$TITLE" "$URL" --} >/dev/null 2>&1 &
 else
     setsid mpv --input-ipc-server="$SOCK" "${EXTRA[@]}" -- "$URL" >/dev/null 2>&1 &
 fi
