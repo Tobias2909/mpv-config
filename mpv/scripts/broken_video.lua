@@ -22,7 +22,7 @@
 -- is not a keyframe. vid=no and back would work as well, but closes the
 -- window in between.
 --
--- When the length of the video track is not known, as with YouTube, a video
+-- When the length of the video track is not known, a video
 -- that really is shorter than its sound looks the same. All tries then fail,
 -- playback goes back to where it was and that place is left alone.
 --

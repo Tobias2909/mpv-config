@@ -1,7 +1,7 @@
 -- free_cache.lua
 -- Hands the previous video's cache back to the system once the next one plays.
 --
--- mpv 0.41 keeps every packet it drops from the demuxer cache in a pool for
+-- mpv keeps every packet it drops from the demuxer cache in a pool for
 -- reuse, and the packet's data stays attached until that packet is reused.
 -- A new video takes one packet from the pool for each packet it reads, so
 -- after a stream that filled the cache, gigabytes stay held for hours. The

@@ -444,28 +444,15 @@ local function toggle()
 end
 
 mp.add_key_binding(KEY, "toggle", toggle)
--- Re-render live state while open (cheap: only when visible).
-mp.observe_property("deband", "native", function()
-    if shown then build() ; overlay:update() end
-end)
-mp.observe_property("loop-file", "native", function()
-    if shown then build() ; overlay:update() end
-end)
--- The ACTIVE marker and the pixel-rate footnote both change on a shader hotkey
--- or a file change, so they need their own re-render or the sheet lies while open.
-mp.observe_property("glsl-shaders", "native", function()
-    if shown then build() ; overlay:update() end
-end)
-mp.observe_property("video-params", "native", function()
-    if shown then build() ; overlay:update() end
-end)
--- Both translation blocks are progress, so they go stale within a second of
--- being drawn. The subtitle worker republishes about once a second and the
--- chat translator only when a line lands, so this rebuilds no more often than
--- the numbers actually change.
-mp.observe_property("user-data/translate_subs", "native", function()
-    if shown then build() ; overlay:update() end
-end)
-mp.observe_property("user-data/chat_translate", "native", function()
-    if shown then build() ; overlay:update() end
-end)
+-- What the sheet shows of the player's state, drawn again when it changes while
+-- the sheet is open. The two translations are progress, about once a second.
+for _, name in ipairs({ "deband", "loop-file", "loop-playlist", "glsl-shaders", "video-params",
+                        "user-data/pov_sync", "user-data/translate_subs",
+                        "user-data/chat_translate" }) do
+    mp.observe_property(name, "native", function()
+        if shown then
+            build()
+            overlay:update()
+        end
+    end)
+end
