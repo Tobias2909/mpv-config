@@ -165,7 +165,7 @@ set_ytdl_opts() {
 # clicked video. Gives up silently if expansion or lookup fails (e.g. the
 # clicked video was removed from the playlist) — mpv then plays from entry 0.
 jump_to_clicked() {
-    local i idx count=0
+    local i idx now count=0
     [[ -n "$CLICKED_VID" ]] || return 0
     for ((i = 0; i < 80; i++)); do
         sleep 0.5
@@ -178,7 +178,12 @@ jump_to_clicked() {
     idx="$(ipc '{"command":["get_property","playlist"]}' 2 \
         | jq -r --arg vid "$CLICKED_VID" \
             '.data | map(.filename | contains($vid)) | index(true) // empty' 2>/dev/null)"
-    [[ "$idx" =~ ^[0-9]+$ ]] && ((idx > 0)) || return 0
+    [[ "$idx" =~ ^[0-9]+$ ]] || return 0
+    # Asked where it is rather than taken to be at the first entry: mpv opens a
+    # playlist at an entry with a saved place, so a click on the first video
+    # would play a later one instead.
+    now="$(ipc '{"command":["get_property","playlist-pos"]}' | jq -r '.data // empty' 2>/dev/null)"
+    [[ "$now" == "$idx" ]] && return 0
     ipc "{\"command\":[\"set_property\",\"playlist-pos\",$idx]}" >/dev/null
 }
 # -----------------------------------------------------------------------------
