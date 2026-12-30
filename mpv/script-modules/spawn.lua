@@ -22,17 +22,46 @@
 -- /dev/null. opts.done(status) is called with the exit code once the child
 -- ends, or with -1 when a signal ended it. opts.fd hands the child one more
 -- open descriptor, which it gets as its fd 3 (ffi only).
--- spawn.kill(handle) kills a child. Its done is never called.
+-- spawn.kill(handle) kills a child at once, spawn.stop(handle) asks it to end
+-- (SIGTERM), for one that has something to clean up. Its done is never called.
 -- spawn.wait(args, opts) starts a child and blocks until it ends, then
 -- returns the status, or -1 when it could not start.
+-- spawn.last_line(file) returns the last line a child wrote to its stderr file,
+-- which is where a program that failed says why, and removes the file.
+-- spawn.helper(name) finds one of the programs in this config's bin folder.
 --
 -- Without LuaJIT's ffi, or off Linux, it falls back to `subprocess`, which
 -- works the same way but forks.
 
-local mp  = require 'mp'
-local msg = require 'mp.msg'
+local mp    = require 'mp'
+local msg   = require 'mp.msg'
+local utils = require 'mp.utils'
 
 local M = {}
+
+function M.last_line(file)
+    local last = ""
+    local f = io.open(file, "r")
+    if f then
+        for line in f:lines() do if line ~= "" then last = line end end
+        f:close()
+    end
+    os.remove(file)
+    return last
+end
+
+-- By full path, because a player started from the browser has the browser's
+-- PATH, which does not know ~/.local/bin. The folder next to this one comes
+-- first, so a player always runs the helpers its scripts were written with.
+function M.helper(name)
+    local home = os.getenv("HOME") or ""
+    for _, file in ipairs({ mp.command_native({ "expand-path", "~~/../bin/" .. name }),
+                            home .. "/.local/bin/" .. name, "/usr/local/bin/" .. name }) do
+        local info = utils.file_info(file)
+        if info and info.is_file then return file end
+    end
+    return name
+end
 
 local has_ffi, ffi = pcall(require, "ffi")
 
@@ -61,6 +90,7 @@ if not has_ffi or ffi.os ~= "Linux" then
         h.killed = true
         mp.abort_async_command(h.id)
     end
+    M.stop = M.kill          -- `subprocess` knows no other way
     function M.wait(args, opts)
         opts = opts or {}
         local res = mp.command_native(command(args, opts)) or {}
@@ -105,7 +135,7 @@ extern char **environ;
 
 local SETSIGDEF, SETSIGMASK = 0x04, 0x08
 local O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC = 0, 1, 64, 512
-local WNOHANG, SIGKILL, EINTR = 1, 9, 4
+local WNOHANG, SIGKILL, SIGTERM, EINTR = 1, 9, 15, 4
 
 -- glibc 2.34 and later. Without it the child keeps every descriptor a script
 -- opened with io.open, which Lua does not mark close on exec.
@@ -199,11 +229,14 @@ function M.start(args, opts)
 end
 
 -- The child stays in kids until it is reaped, else it would stay a zombie.
-function M.kill(h)
-    if h.killed or not kids[h.pid] then return end
+local function signal(h, sig)
+    if not kids[h.pid] then return end
     h.killed = true
-    C.kill(h.pid, SIGKILL)
+    C.kill(h.pid, sig)
 end
+
+function M.kill(h) signal(h, SIGKILL) end
+function M.stop(h) signal(h, SIGTERM) end
 
 function M.wait(args, opts)
     local pid = launch(args, opts)

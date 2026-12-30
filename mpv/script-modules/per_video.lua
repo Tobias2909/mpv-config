@@ -6,6 +6,7 @@
 --   local store = per_video.store("chat")
 --   store.set(per_video.key(), "off")
 --   store.get(per_video.key())          -- "off", or nil
+--   per_video.file_name("yt:...")       -- a key as a file name
 --
 -- mpv's own watch_later cannot do this: it is written only when the player
 -- quits in the middle of a video, and deleted once the video is resumed. A
@@ -19,6 +20,7 @@ local mp    = require "mp"
 local msg   = require "mp.msg"
 local utils = require "mp.utils"
 local spawn = require "spawn"
+local video = require "video"
 
 local M = {}
 
@@ -34,18 +36,10 @@ local DIR = (os.getenv("XDG_STATE_HOME")
 --     POV mode's second player, standard input.
 function M.key()
     local p = mp.get_property("path") or ""
-    local id
-    if p:match("youtube%.com/watch") then
-        id = p:match("[?&]v=([%w_%-]+)")
-    elseif p:match("youtube%.com/live/") then
-        id = p:match("youtube%.com/live/([%w_%-]+)")
-    elseif p:match("youtube%.com/embed/") then
-        id = p:match("youtube%.com/embed/([%w_%-]+)")
-    else
-        id = p:match("^https?://youtu%.be/([%w_%-]+)")
-    end
+    local id = video.youtube_id(p)
     if id then return "yt:" .. id end
-    if p == "" or p == "-" or p:match("^edl:") or p:match("^memory:") or p:match("^fd") then
+    if p == "" or p == "-" or p:match("^edl:") or p:match("^memory:")
+       or p:match("^fd:") or p:match("^fdclose:") then
         return nil
     end
     if p:match("^%a[%w+.-]*://") then
@@ -55,8 +49,9 @@ function M.key()
     return utils.join_path(mp.get_property("working-directory") or "", p)
 end
 
--- djb2 without bit ops, exact in Lua's doubles, as in loudness.lua.
-local function file_name(key)
+-- djb2 without bit ops, exact in Lua's doubles. The names are on disk, so a
+-- change here would lose everything that was stored.
+function M.file_name(key)
     local h = 5381
     for i = 1, #key do h = (h * 33 + key:byte(i)) % 4294967296 end
     local name = key:gsub("[^A-Za-z0-9]+", "_")
@@ -69,7 +64,7 @@ function M.store(name)
     local s = {}
 
     function s.get(key)
-        local f = key and io.open(dir .. "/" .. file_name(key), "r")
+        local f = key and io.open(dir .. "/" .. M.file_name(key), "r")
         if not f then return nil end
         local line = f:read("*l")
         f:close()
@@ -78,7 +73,7 @@ function M.store(name)
 
     function s.set(key, line)
         if not key or s.get(key) == line then return end
-        local path = dir .. "/" .. file_name(key)
+        local path = dir .. "/" .. M.file_name(key)
         local f = io.open(path .. ".tmp", "w")
         if not f then
             spawn.wait({ "mkdir", "-p", dir })

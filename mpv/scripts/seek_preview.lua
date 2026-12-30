@@ -37,7 +37,8 @@
 -- 480x270 picture is 518 KB, so a ten minute video holds about 110 MB of
 -- keyframe pictures, and ram_mb caps a long one by keeping fewer of them.
 -- Storyboard pictures stay at YouTube's 320x180 and are stretched on screen,
--- 230 KB each. The folder of a file is removed when the file ends, and
+-- 230 KB each. A stream of ten hours has 3600 of them, 830 MB, so they are made
+-- smaller when they would pass a quarter of ram_mb on top of it. The folder of a file is removed when the file ends, and
 -- folders left by a player that crashed are removed when the next one starts.
 --
 -- HDR sources are tone mapped, since a PQ picture converted straight to RGB
@@ -67,6 +68,7 @@ local options = require 'mp.options'
 package.path = mp.command_native({ "expand-path", "~~/script-modules/?.lua" })
                .. ";" .. package.path
 local spawn   = require 'spawn'
+local video   = require 'video'
 
 local o = {
     max_width  = 480,
@@ -90,6 +92,9 @@ local SLICE_MIN, SLICE_MAX = 4, 90
 -- YouTube keyframes measured 7 s apart at most. A picture past the last
 -- keyframe of a chain is only trusted this far.
 local MAX_GOP = 10
+-- How often the cache is looked at: while there is more to cut, and otherwise.
+-- A slice takes at least SLICE_MIN of new cache.
+local PUMP, PUMP_IDLE = 0.1, 0.5
 
 local gen = 0           -- bumped per file, a late answer for an old file is dropped
 local dir = nil         -- this file's folder, nil while previews are off
@@ -112,6 +117,7 @@ local kid_n = 0
 local hover = nil       -- last thumb request: { t, x, y }
 local shown = nil       -- what is on screen, so a repeated request costs nothing
 local pump_timer = nil
+local pump_next = 0     -- nothing to cut before this time
 local loaded = false    -- file-loaded has fired for the current file
 
 local function run(cmd, cb)
@@ -494,30 +500,19 @@ local function cut(job)
 end
 
 local function pump()
-    if busy or not dir or W == 0 or failures >= 5 then return end
+    if busy or not dir or W == 0 or failures >= 5 or mp.get_time() < pump_next then return end
     local state = mp.get_property_native("demuxer-cache-state")
     if not state then return end
     if live then prune(state) end
     local job = next_slice(state)
-    if job then cut(job) end
+    if job then cut(job) else pump_next = mp.get_time() + PUMP_IDLE end
 end
 
 ---------------------------------------------------------------- storyboards
 
-local function youtube_json()
-    local res = mp.get_property_native("user-data/mpv/ytdl/json-subprocess-result")
-    if type(res) ~= "table" or res.status ~= 0 or not res.stdout then return end
-    local json = utils.parse_json(res.stdout)
-    if type(json) ~= "table" or json.extractor_key ~= "Youtube" then return end
-    -- the property keeps the last answer, which may belong to another entry
-    local path = mp.get_property("path", "")
-    if not json.id or not path:find(json.id, 1, true) then return end
-    return json
-end
-
 local function storyboard()
-    local json = youtube_json()
-    if not json then return end
+    local json = video.answer()
+    if not json or json.extractor_key ~= "Youtube" then return end
     local pick
     for _, f in ipairs(json.formats or {}) do
         if f.format_note == "storyboard" and f.fragments and f.fps and f.columns and f.rows then
@@ -537,9 +532,11 @@ local function storyboard()
         args[#args + 1] = frag.url
     end
     local out = dir .. "/storyboard.bgra"
+    local total = math.max(1, math.ceil((duration or 0) * pick.fps))
     -- never stored larger than YouTube made it, the overlay stretches it
-    local bw = math.min(W, pick.width)
-    local bh = math.floor(bw * H / W / 2 + 0.5) * 2
+    local bw = math.min(W, pick.width, math.sqrt(o.ram_mb * 1e6 / 4 / 4 / total * W / H))
+    bw = math.max(2, math.floor(bw / 2) * 2)
+    local bh = math.max(2, math.floor(bw * H / W / 2 + 0.5) * 2)
     local sheets = {}
     for k = 1, #pick.fragments do sheets[k] = ("%s/sb_%04d.jpg"):format(dir, k - 1) end
     launch(args, function()
@@ -583,7 +580,6 @@ local function storyboard()
                     msg.warn("storyboard stopped early: " .. stderr)
                 end
                 if done == 0 then return end
-                local total = math.ceil((duration or 0) * pick.fps)
                 board = { file = out, interval = 1 / pick.fps, count = math.min(done, total),
                           w = bw, h = bh }
                 msg.verbose(("storyboard %s, %d pictures, one per %.1f s")
@@ -609,6 +605,7 @@ local function stop()
     remove_dir(dir)
     dir, W, H, tonemap, duration, live, growing, live_gap = nil, 0, 0, false, nil, false, false, 1
     pics, chains, board, busy, failures, slice_n, shown = {}, {}, nil, false, 0, 0, nil
+    pump_next = 0
     loaded = false
     publish(true)
 end
@@ -636,7 +633,7 @@ local function start()
     -- stream did, so no storyboard would line up
     if not live then storyboard() end
     if not pump_timer then
-        pump_timer = mp.add_periodic_timer(0.1, pump)
+        pump_timer = mp.add_periodic_timer(PUMP, pump)
     else
         pump_timer:resume()
     end

@@ -36,6 +36,7 @@ local mp    = require 'mp'
 local msg   = require 'mp.msg'
 local utils = require 'mp.utils'
 local spawn = require 'spawn'
+local each_line = require 'lines'
 local ffi   = require 'ffi'
 
 ffi.cdef [[
@@ -94,13 +95,10 @@ function M:read()
         if n <= 0 then break end
         self.pending = self.pending .. ffi.string(buf, n)
     end
-    while true do
-        local nl = self.pending:find("\n", 1, true)
-        if not nl then break end
-        local m = utils.parse_json(self.pending:sub(1, nl - 1))
-        self.pending = self.pending:sub(nl + 1)
+    self.pending = each_line(self.pending, function(line)
+        local m = utils.parse_json(line)
         if m then self:dispatch(m) end
-    end
+    end)
 end
 
 function M:dispatch(m)

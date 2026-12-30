@@ -65,7 +65,9 @@ local options = require "mp.options"
 
 package.path = mp.command_native({ "expand-path", "~~/script-modules/?.lua" })
                .. ";" .. package.path
-local spawn = require "spawn"
+local per_video = require "per_video"
+local spawn     = require "spawn"
+local video     = require "video"
 
 local o = {
     target  = -18,   -- LUFS every recording is brought to
@@ -111,7 +113,7 @@ local function write_file(path, text)
     -- Renamed over the old one so a reader never sees half a number.
     local f = io.open(tmp, "w")
     if not f and not made_dir then
-        os.execute(string.format("mkdir -p %q", DIR))
+        spawn.wait({ "mkdir", "-p", DIR })
         made_dir = true
         f = io.open(tmp, "w")
     end
@@ -149,60 +151,25 @@ end
 
 ------------------------------------------------------------------ identity
 
--- djb2 without bit ops, exact in Lua's doubles. A stored name always ends in
--- `_` and 8 hex digits and every `-` becomes `_`, so `volume` cannot be one.
+-- A stored name always ends in `_` and 8 hex digits, so `volume` cannot be one.
 local function key_file(k)
-    local h = 5381
-    for i = 1, #k do h = (h * 33 + k:byte(i)) % 4294967296 end
-    local name = k:gsub("[^A-Za-z0-9]+", "_")
-    if #name > 80 then name = name:sub(-80) end
-    return string.format("%s/%s_%08x", DIR, name, h)
+    return DIR .. "/" .. per_video.file_name(k)
 end
 
 -- What counts as "the same video".
 --   * YouTube -> the video id alone, so a video opened directly and out of a
 --     `&list=` playlist or a mix is one video.
---   * Twitch -> the channel. The wrapper resolves a channel to a fresh HLS
---     playlist on every launch, which names the channel nowhere, so the
---     wrapper hands the name over: by a script message to a player that is
---     already running, by a script option to one it starts. An mpv started
---     by hand is still recognised by its `twitch.tv/<name>` title.
+--   * Twitch -> the channel, since its stream has a new address every time.
 --   * everything else -> the path or URL as it is.
-local twitch_login = nil
-local twitch_next  = nil
-
-mp.register_script_message("twitch-channel", function(login)
-    twitch_next = (login ~= "" and login) or nil
-end)
-
-local function youtube_id(url)
-    if url:match("youtube%.com/watch") then
-        return url:match("[?&]v=([%w_%-]+)")
-    elseif url:match("youtube%.com/live/") then
-        return url:match("youtube%.com/live/([%w_%-]+)")
-    elseif url:match("youtube%.com/embed/") then
-        return url:match("youtube%.com/embed/([%w_%-]+)")
-    end
-    return url:match("^https?://youtu%.be/([%w_%-]+)")
-end
-
 local function identity()
     local path = mp.get_property("path") or ""
     if path == "" then return nil end
 
-    local id = youtube_id(path)
+    local id = video.youtube_id(path)
     if id then return "yt:" .. id end
 
-    local chan = twitch_login or mp.get_opt("twitch_channel")
-    if not chan or chan == "" then
-        chan = (mp.get_property("force-media-title") or "")
-               :match("^twitch%.tv/([^%s/]+)")
-    end
-    -- A script option outlives the file it came with, so it only counts while
-    -- the path really is a resolved stream.
-    if chan and chan ~= "" and (path:match("%.m3u8") or path:match("ttvnw%.net")) then
-        return "twitch:" .. chan:lower()
-    end
+    local channel = video.twitch_stream()
+    if channel then return "twitch:" .. channel end
 
     return path
 end
@@ -391,15 +358,8 @@ end
 
 -- The address of the video's own sound stream when yt-dlp gave one, else nil.
 local function stream_of_sound()
-    local res = mp.get_property_native("user-data/mpv/ytdl/json-subprocess-result")
-    if type(res) ~= "table" or res.status ~= 0 or type(res.stdout) ~= "string" then
-        return nil
-    end
-    local j = utils.parse_json(res.stdout)
-    if type(j) ~= "table" or (j._type and j._type ~= "video") then return nil end
-    if j.is_live or j.live_status == "is_live" or j.live_status == "is_upcoming" then
-        return nil
-    end
+    local j = video.answer()
+    if not j or video.is_live(j) or j.live_status == "is_upcoming" then return nil end
     local function plain(f)
         return type(f) == "table" and type(f.url) == "string"
                and (f.protocol == "https" or f.protocol == "http")
@@ -565,7 +525,7 @@ local function next_in_queue()
         n = 0
     end
     if n == pos then return nil end
-    local id = youtube_id(mp.get_property("playlist/" .. n .. "/filename") or "")
+    local id = video.youtube_id(mp.get_property("playlist/" .. n .. "/filename"))
     return id and "yt:" .. id, id
 end
 
@@ -733,7 +693,6 @@ mp.add_hook("on_load", 30, function()
     end
     ensure_meter()
 
-    twitch_login, twitch_next = twitch_next, nil
     key = identity()
     stop_look()
     if not key then return end
