@@ -9,7 +9,8 @@
 # - All other URLs go straight to mpv (which uses ytdl_hook → yt-dlp).
 # - In POV mode the URL joins the video playing as one more point of view.
 # - If a previous ff2mpv-spawned mpv is still alive, swap its current file
-#   for the new URL via IPC. Otherwise start a fresh mpv.
+#   for the new URL via IPC. Otherwise start a fresh mpv. One handoff does that
+#   at a time, so two quick clicks cannot start two players.
 
 set -u
 
@@ -35,8 +36,8 @@ ipc() { printf '%s\n' "$1" | socat -t "${2:-0.5}" - "UNIX-CONNECT:$SOCK" 2>/dev/
 
 # Title hint for the OSD; defaults to original URL, overwritten for Twitch.
 TITLE=""
-# Twitch channel login, when the URL was a Twitch one. `set -u` is on, so
-# every reader of this needs it to exist even when it never gets a value.
+# Twitch channel login, when the URL was a channel's live stream. `set -u` is
+# on, so every reader of this needs it to exist even when it never gets a value.
 TWITCH_LOGIN=""
 
 # YouTube URL canonicalization -------------------------------------------------
@@ -50,8 +51,14 @@ TWITCH_LOGIN=""
 # needs it). Playlist entries are unaffected — yt-dlp already emits bare
 # watch?v=ID for those. Accepted trade: a shared ?t= deep link no longer jumps
 # to that timestamp in mpv.
+# A video has more than one page, /live/ID and /shorts/ID among them, and each
+# becomes the same watch URL. The two words left out are player pages without a
+# video in their address, and as long as an id.
 if [[ "$URL" =~ ^https?://([^/]+\.)?youtu\.be/([A-Za-z0-9_-]{11}) ]]; then
     URL="https://www.youtube.com/watch?v=${BASH_REMATCH[2]}"
+elif [[ "$URL" =~ ^https?://([^/]+\.)?youtube(-nocookie)?\.com/(live|shorts|embed|v)/([A-Za-z0-9_-]{11})([/?\&#]|$) ]] &&
+     [[ "${BASH_REMATCH[4]}" != live_stream && "${BASH_REMATCH[4]}" != videoseries ]]; then
+    URL="https://www.youtube.com/watch?v=${BASH_REMATCH[4]}"
 fi
 if [[ "$URL" =~ ^https?://([^/]+\.)?youtube\.com/watch ]]; then
     # NOTE: each [[ =~ ]] resets BASH_REMATCH — capture immediately.
@@ -84,9 +91,14 @@ fi
 # -----------------------------------------------------------------------------
 
 # Twitch handling --------------------------------------------------------------
-# Match http(s)://(www.)twitch.tv/<channel>[/...]
-if [[ "$URL" =~ ^https?://(www\.)?twitch\.tv/([^/?#]+) ]]; then
+# streamlink resolves recordings and clips too, but only a channel's own page
+# has a live chat to go with it, so only that names the channel.
+if [[ "$URL" =~ ^https?://(www\.|m\.)?twitch\.tv/([^/?#]+)(/([^/?#]+))? ]]; then
     CHANNEL="${BASH_REMATCH[2]}"
+    PAGE="$CHANNEL${BASH_REMATCH[3]}"
+    case "$PAGE" in
+        videos/* | directory | directory/* | */clip | */v | */video) CHANNEL="" ;;
+    esac
     if command -v streamlink >/dev/null 2>&1; then
         # --json prints the resolved HLS m3u8 AND the channel's metadata, so
         # the title costs nothing over the --stream-url call this used to make.
@@ -96,18 +108,17 @@ if [[ "$URL" =~ ^https?://(www\.)?twitch\.tv/([^/?#]+) ]]; then
         RESOLVED="$(jq -r '.url // empty' <<<"$SL_JSON" 2>/dev/null)"
         if [[ -n "$RESOLVED" ]]; then
             URL="$RESOLVED"
-            # "Channel — what the stream is called  ·  Category". The resolved
-            # m3u8 carries no channel name at all, which is why this used to
-            # be the bare twitch.tv/<channel> the player had nothing better
-            # than. Whatever the channel left blank is left out.
+            # "Channel — what the stream is called  ·  Category", since the
+            # resolved m3u8 says none of it. Whatever the channel left blank is
+            # left out.
             TITLE="$(jq -r '[.metadata.author, .metadata.title]
                              | map(select(. != null and . != ""))
                              | join(" — ")' <<<"$SL_JSON" 2>/dev/null)"
             SL_CATEGORY="$(jq -r '.metadata.category // empty' <<<"$SL_JSON" 2>/dev/null)"
             [[ -n "$TITLE" && -n "$SL_CATEGORY" ]] && TITLE="$TITLE  ·  $SL_CATEGORY"
-            [[ -z "$TITLE" ]] && TITLE="twitch.tv/$CHANNEL"
-            # The chat overlay used to read the channel back out of the title.
-            # It is told directly now, since the title no longer contains it.
+            [[ -z "$TITLE" ]] && TITLE="twitch.tv/$PAGE"
+            # The title does not name the channel's login, so the scripts that
+            # need it are told, see OPTS and EXTRA below.
             TWITCH_LOGIN="$CHANNEL"
         fi
         # On failure: fall through with original URL → mpv+yt-dlp path.
@@ -195,6 +206,14 @@ is_alive() {
     [[ -n "$reply" ]] && jq -e '.error == "success"' <<<"$reply" >/dev/null 2>&1
 }
 
+# From here to a player that answers, one handoff at a time: a second click
+# while the first one's player is still starting would find none and start
+# another, and take the socket away from the first. Held on a descriptor, so it
+# is given up however this ends. Whatever keeps running after this script has
+# to close it ({LOCK}>&-), or it would hold the lock for as long as it runs.
+exec {LOCK}>"$SOCK.lock"
+flock -w 15 "$LOCK"
+
 if is_alive; then
     set_ytdl_opts
     # append-play (not plain append): if the instance sat idle/finished, the
@@ -210,9 +229,12 @@ if is_alive; then
     # the title is Japanese.
     TITLE_BYTES="$(printf '%s' "$TITLE" | wc -c)"
     OPTS="force-media-title=%${TITLE_BYTES}%${TITLE}"
-    # Before the loadfile on purpose: IPC commands are handled in order, so the
-    # overlay has the channel by the time the file it belongs to is loaded.
     if [[ -n "$TWITCH_LOGIN" ]]; then
+        # Per file like the title, so a stream that waits in the queue still
+        # has its channel when its turn comes.
+        OPTS="$OPTS,script-opts-append=twitch_channel=$TWITCH_LOGIN"
+        # And said aloud, for other programs that listen on this socket. Before
+        # the loadfile on purpose: IPC commands are handled in order.
         ipc "$(jq -c -n --arg c "$TWITCH_LOGIN" \
             '{command:["script-message","twitch-channel",$c]}')" >/dev/null || true
     fi
@@ -228,7 +250,7 @@ if is_alive; then
         ipc '{"command":["set_property","window-minimized",false]}' >/dev/null || true
     fi
     if ((WANT_PLAYLIST)); then
-        jump_to_clicked >/dev/null 2>&1 &
+        jump_to_clicked >/dev/null 2>&1 {LOCK}>&- &
         disown
     fi
     exit 0
@@ -247,23 +269,30 @@ EXTRA=()
 # player agree without needing a second toggle.
 ((QUEUE)) && EXTRA+=(--loop-playlist=inf)
 ((WANT_PLAYLIST)) && EXTRA+=(--ytdl-raw-options-append=yes-playlist=)
-((IS_MIX)) && EXTRA+=(--ytdl-raw-options-append=playlist-end=$MIX_LIMIT)
-# Same channel name, for an instance that does not exist yet. Appended rather
-# than set, so it cannot drop a script option that came from a config file.
-[[ -n "$TWITCH_LOGIN" ]] && EXTRA+=(--script-opts-append=twitch_channel=$TWITCH_LOGIN)
-# The title belongs to this one file, which is what --{ and --} say. As an
-# ordinary option it would stay for the whole session, on every video that
-# something else puts in the playlist without a title of its own. Nothing can
-# end the options inside the braces, so an address must not look like one.
-if [[ -n "$TITLE" && "$URL" != -* ]]; then
+((IS_MIX)) && EXTRA+=("--ytdl-raw-options-append=playlist-end=$MIX_LIMIT")
+# The title and the channel belong to this one file, which is what --{ and --}
+# say. As ordinary options they would stay for the whole session, on every video
+# that something else puts in the playlist without its own. Nothing can end the
+# options inside the braces, so an address must not look like one.
+FILE_OPTS=()
+[[ -n "$TITLE" ]] && FILE_OPTS+=("--force-media-title=$TITLE")
+[[ -n "$TWITCH_LOGIN" ]] && FILE_OPTS+=("--script-opts-append=twitch_channel=$TWITCH_LOGIN")
+if ((${#FILE_OPTS[@]})) && [[ "$URL" != -* ]]; then
     setsid mpv --input-ipc-server="$SOCK" "${EXTRA[@]}" \
-        --{ --force-media-title="$TITLE" "$URL" --} >/dev/null 2>&1 &
+        '--{' "${FILE_OPTS[@]}" "$URL" '--}' >/dev/null 2>&1 {LOCK}>&- &
 else
-    setsid mpv --input-ipc-server="$SOCK" "${EXTRA[@]}" -- "$URL" >/dev/null 2>&1 &
+    setsid mpv --input-ipc-server="$SOCK" "${EXTRA[@]}" -- "$URL" >/dev/null 2>&1 {LOCK}>&- &
 fi
+PLAYER=$!
 disown
 if ((WANT_PLAYLIST)); then
-    jump_to_clicked >/dev/null 2>&1 &
+    jump_to_clicked >/dev/null 2>&1 {LOCK}>&- &
     disown
 fi
+# The next handoff may go on once this player answers, or is gone.
+for ((i = 0; i < 100; i++)); do
+    is_alive && break
+    kill -0 "$PLAYER" 2>/dev/null || break
+    sleep 0.1
+done
 exit 0
