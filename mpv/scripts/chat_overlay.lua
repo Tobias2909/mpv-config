@@ -21,6 +21,7 @@ local utils = require 'mp.utils'
 package.path = mp.command_native({ "expand-path", "~~/script-modules/?.lua" })
                .. ";" .. package.path
 local per_video = require 'per_video'
+local spawn     = require 'spawn'
 
 -------------------------------------------------------------------- tunables
 
@@ -1344,15 +1345,13 @@ pump_fetch = function()
 
     local args = { emote_cmd() }
     for _, u in ipairs(batch) do args[#args + 1] = u end
-    emote_inflight = true
-    mp.command_native_async({
-        name = "subprocess", args = args, playback_only = false,
-        capture_stdout = false, capture_stderr = false,
-    }, function()
+    -- Not mpv's `subprocess`: this runs all through a video, and each of those
+    -- copies the player's page tables, see script-modules/spawn.lua.
+    emote_inflight = spawn.start(args, { done = function()
         emote_inflight = false
         for _, u in ipairs(batch) do emote_known[u] = nil end  -- re-test cache
         dirty = true
-    end)
+    end }) ~= nil
 end
 
 -- Which frame of an animated emote is due right now. Wall clock, not
