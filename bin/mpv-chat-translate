@@ -30,9 +30,9 @@ costs no video memory until there is Japanese to translate.
 import importlib.machinery
 import importlib.util
 import os
-import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+# Resolved, since both the config folder and ~/.local/bin are often links.
+HERE = os.path.dirname(os.path.realpath(__file__))
 
 
 def _load_worker():
@@ -44,8 +44,6 @@ def _load_worker():
     definition of what counts as a Japanese character.
     """
     path = os.path.join(HERE, "mpv-translate-source")
-    if not os.path.isfile(path):
-        path = os.path.expanduser("~/.local/bin/mpv-translate-source")
     # A loader has to be named explicitly: the file has no .py suffix, and
     # spec_from_file_location picks a loader by extension, returning None here.
     loader = importlib.machinery.SourceFileLoader("mpv_translate_source", path)

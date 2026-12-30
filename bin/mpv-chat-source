@@ -57,11 +57,23 @@ def colour_for(name):
     return PALETTE[zlib.crc32(name.lower().encode("utf-8")) % len(PALETTE)]
 
 _stop = False
+_parent = os.getppid()
 
 
 def _sigterm(*_a):
     global _stop
     _stop = True
+
+
+def stopped():
+    """True once mpv asked for the end, or is gone without having asked."""
+    return _stop or os.getppid() != _parent
+
+
+def pause(seconds):
+    until = time.monotonic() + seconds
+    while not stopped() and time.monotonic() < until:
+        time.sleep(0.2)
 
 
 class Sink:
@@ -101,6 +113,10 @@ class Sink:
 # --------------------------------------------------------------------- twitch
 
 IRC_HOST, IRC_PORT = "irc.chat.twitch.tv", 6697
+# A connection that died without a word looks like a chat nobody writes in. So
+# after this many seconds of silence the server is asked for a sign of life, and
+# without one the connection is made anew.
+IRC_QUIET, IRC_ANSWER = 60, 30
 TAG_RE = re.compile(r"^@([^ ]*) :([^!]+)![^ ]* PRIVMSG #[^ ]+ :(.*)$")
 
 
@@ -130,55 +146,67 @@ def handle_privmsg(line, sink):
     sink.emit(user, clean, color=color, e=emotes or None)
 
 
-def run_twitch(channel, sink):
-    backoff = 1
-    room_id = None
-    while not _stop:
+def twitch_session(sock, channel, sink):
+    """One connection, until it ends."""
+    global _room_id
+    nick = "justinfan%d" % random.randint(10000, 99999)
+    sock.settimeout(1.0)
+    sock.sendall(b"CAP REQ :twitch.tv/tags twitch.tv/commands\r\n")
+    sock.sendall(("PASS SCHMOOPIIE\r\nNICK %s\r\n" % nick).encode())
+    sock.sendall(("JOIN #%s\r\n" % channel).encode())
+    buf = b""
+    heard, asked = time.monotonic(), False
+    while not stopped():
         try:
-            ctx = ssl.create_default_context()
-            raw = socket.create_connection((IRC_HOST, IRC_PORT), timeout=20)
-            sock = ctx.wrap_socket(raw, server_hostname=IRC_HOST)
-            sock.settimeout(1.0)
-            nick = "justinfan%d" % random.randint(10000, 99999)
-            sock.sendall(b"CAP REQ :twitch.tv/tags twitch.tv/commands\r\n")
-            sock.sendall(("PASS SCHMOOPIIE\r\nNICK %s\r\n" % nick).encode())
-            sock.sendall(("JOIN #%s\r\n" % channel).encode())
-            backoff = 1
-            buf = b""
-            while not _stop:
+            data = sock.recv(65536)
+        except socket.timeout:
+            quiet = time.monotonic() - heard
+            if quiet > IRC_QUIET + IRC_ANSWER:
+                break
+            if quiet > IRC_QUIET and not asked:
+                sock.sendall(b"PING :tmi.twitch.tv\r\n")
+                asked = True
+            continue
+        if not data:
+            break
+        heard, asked = time.monotonic(), False
+        lines = (buf + data).split(b"\r\n")
+        buf = lines.pop()
+        for line in lines:
+            text = line.decode("utf-8", "replace")
+            if text.startswith("PING"):
+                sock.sendall(b"PONG :tmi.twitch.tv\r\n")
+            elif text.startswith("@") and " ROOMSTATE " in text:
+                # The channel's numeric id, needed for the 7TV/BTTV/FFZ
+                # lookups, arrives free in this tag right after JOIN.
+                rid = parse_tags(text[1:].split(" ", 1)[0]).get("room-id")
+                if rid and rid != _room_id:
+                    _room_id = rid
+                    threading.Thread(target=load_third_party,
+                                     args=(rid,), daemon=True).start()
+            else:
+                # one message nobody thought of must not end the chat
                 try:
-                    data = sock.recv(65536)
-                except socket.timeout:
-                    continue
-                if not data:
-                    break
-                buf += data
-                while b"\r\n" in buf:
-                    line, buf = buf.split(b"\r\n", 1)
-                    text = line.decode("utf-8", "replace")
-                    if text.startswith("PING"):
-                        sock.sendall(b"PONG :tmi.twitch.tv\r\n")
-                        continue
-                    if text.startswith("@") and " ROOMSTATE " in text:
-                        # The channel's numeric id, needed for the 7TV/BTTV/FFZ
-                        # lookups, arrives free in this tag right after JOIN.
-                        rid = parse_tags(text[1:].split(" ", 1)[0]).get("room-id")
-                        if rid and rid != room_id:
-                            room_id = rid
-                            threading.Thread(target=load_third_party,
-                                             args=(rid,), daemon=True).start()
-                        continue
                     handle_privmsg(text, sink)
-            try:
-                sock.close()
-            except OSError:
-                pass
-        except Exception:
+                except Exception:
+                    pass
+
+
+def run_twitch(channel, sink):
+    ctx = ssl.create_default_context()
+    backoff = 1
+    while not stopped():
+        began = time.monotonic()
+        try:
+            with socket.create_connection((IRC_HOST, IRC_PORT), timeout=20) as raw, \
+                    ctx.wrap_socket(raw, server_hostname=IRC_HOST) as sock:
+                twitch_session(sock, channel, sink)
+        except OSError:
             pass
-        if _stop:
-            return
-        time.sleep(min(backoff, 30))
-        backoff *= 2
+        # Only a connection that lasted counts, else a server that takes them
+        # and drops them would be asked every second.
+        backoff = 1 if time.monotonic() - began > 60 else min(backoff * 2, 30)
+        pause(backoff)
 
 
 # ------------------------------------------------------ twitch emotes (2b)
@@ -196,8 +224,8 @@ HTTP_TIMEOUT = 8
 ACTION_RE = re.compile("^\x01ACTION (.*)\x01$")
 _WORD = re.compile(r"\S+")
 
-_tp_cache = {}      # room-id -> {name: url}, so a reconnect refetches nothing
-_third_party = {}   # live map for the current channel (swapped in atomically)
+_room_id = None     # of the channel, known since the first connection
+_third_party = {}   # name -> url, swapped in whole once it is complete
 
 
 def _get_json(url):
@@ -251,10 +279,6 @@ def load_third_party(room_id):
     source. Messages that arrive before the map lands simply render as text.
     """
     global _third_party
-    cached = _tp_cache.get(room_id)
-    if cached is not None:
-        _third_party = cached
-        return
     out = {}
     steps = (
         lambda: _seventv(out, "https://7tv.io/v3/emote-sets/global"),
@@ -269,7 +293,6 @@ def load_third_party(room_id):
             step()
         except Exception:
             pass
-    _tp_cache[room_id] = out
     _third_party = out
 
 
@@ -417,8 +440,7 @@ def yt_handle_record(rec, sink):
         sink.emit(author, text, t=t, e=emojis, w=w)
 
 
-# mpv aborts the helper with SIGKILL (mode change, file change, quit), so the
-# finally-block below cannot be the only cleanup. The dir name therefore
+# A helper that is killed cleans nothing up. The dir name therefore
 # carries the owning pid: any sibling whose pid is gone is provably stale and
 # gets reaped by the next run. A live pid is left alone even though it may be
 # an unrelated process after pid reuse -- leaking a dir is cheaper than
@@ -473,8 +495,8 @@ def log(text):
 
 
 def _lines(text):
-    return [l.strip() for l in text.replace("\r", "\n").split("\n")
-            if l.strip()]
+    return [line.strip() for line in text.replace("\r", "\n").split("\n")
+            if line.strip()]
 
 
 def _yt_reason(err_text, out_text, status):
@@ -482,7 +504,7 @@ def _yt_reason(err_text, out_text, status):
     video without chat ends on "[info] There are no subtitles for the
     requested languages", on stdout and with status 0."""
     err, out = _lines(err_text), _lines(out_text)
-    errors = [l for l in err if l.startswith("ERROR:")]
+    errors = [line for line in err if line.startswith("ERROR:")]
     for lines in (errors, out, err):
         if lines:
             return lines[-1]
@@ -525,10 +547,10 @@ def _yt_attempt(url, sink):
         proc = subprocess.Popen(cmd, stdout=out, stderr=err)
     part, done = base + ".live_chat.json.part", base + ".live_chat.json"
     fh = None
-    pending = ""
+    pending = b""
     reason = ""
     try:
-        while not _stop:
+        while not stopped():
             # Asked BEFORE reading: once yt-dlp has exited, the read below is
             # sure to get everything it wrote, so stopping on an empty read
             # loses nothing.
@@ -541,15 +563,13 @@ def _yt_attempt(url, sink):
                         break
                     time.sleep(0.4)
                     continue
-                fh = open(src, "r", encoding="utf-8", errors="replace")
+                # As bytes: a read can end in the middle of a character.
+                fh = open(src, "rb")
             chunk = fh.read()
             if chunk:
-                pending += chunk
-                while "\n" in pending:
-                    line, pending = pending.split("\n", 1)
-                    line = line.strip()
-                    if not line:
-                        continue
+                lines = (pending + chunk).split(b"\n")
+                pending = lines.pop()
+                for line in lines:
                     try:
                         yt_handle_record(json.loads(line), sink)
                     except Exception:
@@ -602,13 +622,11 @@ def run_youtube(url, sink):
     name = "yt:" + m.group(1) if m else url
     reason = ""
     for n, wait in enumerate(YT_WAITS, 1):
-        until = time.time() + wait
-        while not _stop and time.time() < until:
-            time.sleep(0.2)
-        if _stop:
+        pause(wait)
+        if stopped():
             return
         made, status, reason = _yt_attempt(url, sink)
-        if _stop:
+        if stopped():
             return
         if made:
             how = "" if n == 1 else ", on try %d" % n

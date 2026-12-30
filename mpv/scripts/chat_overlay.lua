@@ -1,6 +1,6 @@
 -- chat_overlay.lua -- live chat next to / over the video.
 --
--- Sources (normalised to JSONL by ~/.local/bin/mpv-chat-source):
+-- Sources (normalised to JSONL by bin/mpv-chat-source):
 --   * Twitch live      -- anonymous IRC
 --   * YouTube live     -- yt-dlp's live_chat download, tailed while it streams
 --   * YouTube VOD      -- same download, replayed against time-pos
@@ -12,7 +12,9 @@
 --
 -- The wheel over the chat scrolls back through it, in either layout.
 --
--- Emote images are deliberately NOT handled yet; emote names render as text.
+-- Emotes are pictures laid over the text with overlay-add, fetched and decoded
+-- by bin/mpv-chat-emote. Until one is there, or when there is none, its name
+-- stands in the line instead.
 
 local mp    = require 'mp'
 local msg   = require 'mp.msg'
@@ -20,18 +22,16 @@ local utils = require 'mp.utils'
 
 package.path = mp.command_native({ "expand-path", "~~/script-modules/?.lua" })
                .. ";" .. package.path
+local each_line = require 'lines'
 local per_video = require 'per_video'
 local spawn     = require 'spawn'
+local video     = require 'video'
 
 -------------------------------------------------------------------- tunables
 
--- Column width differs per layout: "beside" also shrinks the video by this
--- much, so a narrower column costs less picture; "over" covers video either
--- way, so it can stay wider.
+-- "beside" also shrinks the video by this much, so a narrow column costs less
+-- picture. "over" has a box of its own, see UI.default.
 local COL_BESIDE  = 1 / 6     -- chat column width in "beside", fraction of width
-local COL_OVER    = 1 / 6     -- chat column width in "over"
-local OVER_GAP_R  = 1 / 6     -- empty strip right of the "over" panel
-local OVER_RATIO  = 1 / 4     -- chat height in "over" mode, fraction of height
 local FONT_SIZE   = 22        -- in the 1920x1080 virtual canvas below
 -- Monospace is not cosmetic: emote images are positioned by column, so the
 -- glyph advance has to be exact.
@@ -110,6 +110,9 @@ local PREVIEW_ID = 42
 -- messages instead of 63/4 ~ 15).
 local MAX_PER_MSG  = 6        -- image slots one message may claim
 local FETCH_BATCH  = 8
+-- An emote that could not be fetched is asked for again after this long, not
+-- by the next message that has it: a busy chat would start a fetch a second.
+local EMOTE_RETRY  = 300
 local LINE_SPACE  = 1.25      -- line height multiplier
 local PAD         = 12
 -- Generous on purpose: real chat is far smaller than it feels. A 7 h 44 m
@@ -171,8 +174,9 @@ local FADE_STEPS  = 8
 local FADE_TIME   = 0.20      -- seconds for the fade in/out
 
 -- The "over" box: carried by its head, sized by its corners, and kept in
--- shares of the screen, so a screen of another size puts it in the same place. One table, because LuaJIT allows a
--- chunk 200 locals and a function 60 upvalues.
+-- shares of the screen, so a screen of another size puts it in the same place.
+-- One table, because LuaJIT allows a chunk 200 locals and a function 60
+-- upvalues.
 local UI = {
     -- 4/6 in from the left, 1/6 wide, 1/4 high, which is 8 rows.
     default   = { x = 4 / 6, y = 0.02, w = 1 / 6, h = 1 / 4 },
@@ -276,14 +280,8 @@ local osc_t, osc_b = 0, 0
 
 local overlay      = nil
 local source       = nil   -- { platform = "twitch"|"youtube", target = "..." }
--- Twitch channel login for the file being played, and the one announced for
--- the file that is about to be. The wrapper resolves a Twitch URL to an m3u8
--- that carries the channel name NOWHERE, and it now titles the stream with
--- what the channel is actually streaming instead of the bare URL, so the name
--- is handed over directly rather than read back out of the title.
-local twitch_login = nil
-local twitch_next  = nil
-local helper       = nil   -- async subprocess handle
+local helper       = nil   -- the running chat source, see spawn.lua
+local helper_ended = nil   -- size of its file once it has written everything
 local path         = nil   -- JSONL file the helper appends to
 local read_pos     = 0
 local pending      = ""
@@ -301,7 +299,8 @@ local tr_poll      = nil
 local stop_translate = nil
 local publish_translate = nil
 local emote_cols   = nil
-local lag_samples  = {}    -- {t = arrival, v = pipeline lag} rolling window
+local render       = nil
+local lag_samples  = {}    -- {t = arrival, v = pipeline lag}, see note_lag()
 local smooth_delay = 0     -- current adaptive target, seconds
 local last_show_at = nil   -- monotonicity guard when the target changes
 local anchor_a     = nil   -- ARRIVAL wall clock of the anchor message
@@ -655,12 +654,6 @@ end
 
 ------------------------------------------------------------------ detection
 
--- `path` is authoritative; media-title is NOT, and neither is a script option.
--- The wrapper starts mpv with a GLOBAL forced title whenever the first URL is
--- a Twitch stream, and both that and --script-opts survive every later file in
--- the session (a YouTube handoff passes no title option). So a YouTube video
--- in a session that began on Twitch still reports the channel's title.
--- Checking the title first reconnected the Twitch chat over a YouTube stream.
 -- Does this YouTube video actually HAVE chat? mpv already knows: ytdl_hook
 -- ran yt-dlp to play the video, and a live stream or a was-live VOD with
 -- replay lists a subtitle whose language is exactly "live_chat". A plain
@@ -671,25 +664,18 @@ end
 -- Not from track-list: mpv 0.42's ytdl_hook skips every subtitle that needs
 -- one of yt-dlp's own downloaders, and live chat is one (protocol
 -- youtube_live_chat, youtube_live_chat_replay on a VOD), so it never becomes
--- a track. The track scan stays as the fallback for when that property is
--- missing. The id check skips an answer left over from an earlier video, as
--- in sponsorblock.
+-- a track. The track scan stays as the fallback for when there is no answer.
 -- Note it must match the language, not merely "has subtitles": an ordinary
 -- video with captions has subtitles too.
-local function youtube_has_chat(p)
-    local id = p:match("[?&]v=([%w_-]+)") or p:match("youtu%.be/([%w_-]+)")
-    local res = mp.get_property_native("user-data/mpv/ytdl/json-subprocess-result")
-    if type(res) == "table" and res.status == 0
-            and type(res.stdout) == "string" and res.stdout ~= "" then
-        local j = utils.parse_json(res.stdout)
-        if type(j) == "table" and (not id or j.id == id) then
-            for _, key in ipairs({ "subtitles", "requested_subtitles" }) do
-                if type(j[key]) == "table" and j[key].live_chat ~= nil then
-                    return true
-                end
+local function youtube_has_chat()
+    local j = video.answer()
+    if j then
+        for _, key in ipairs({ "subtitles", "requested_subtitles" }) do
+            if type(j[key]) == "table" and j[key].live_chat ~= nil then
+                return true
             end
-            return false
         end
+        return false
     end
     for _, t in ipairs(mp.get_property_native("track-list") or {}) do
         if t.type == "sub" and t.lang == "live_chat" then return true end
@@ -697,54 +683,30 @@ local function youtube_has_chat(p)
     return false
 end
 
--- Sent by the wrapper before its loadfile, so it is here in time. mpv keeps
--- IPC commands in order, which is what makes "before" reliable.
-mp.register_script_message("twitch-channel", function(login)
-    twitch_next = (login ~= "" and login) or nil
-end)
-
+-- The path decides. A title or a script option can outlive the file it came
+-- with, so they only name the channel of a path that really is a stream.
 local function detect_source()
     local p = mp.get_property("path") or ""
-
-    if p:match("youtube%.com/watch") or p:match("youtu%.be/") then
-        if not youtube_has_chat(p) then return nil end
-        return { platform = "youtube", target = p }
+    if video.youtube_id(p) then
+        return youtube_has_chat() and { platform = "youtube", target = p } or nil
     end
-
-    -- Twitch arrives as a streamlink m3u8, which names the channel nowhere,
-    -- so the name has to come from outside the path: the wrapper's handover
-    -- first, then the script option it uses for an instance it had to start,
-    -- and last a title still shaped like the URL, which is what mpv started
-    -- by hand on a resolved m3u8 has. Only ever for a path that really is
-    -- that stream.
-    if p:match("%.m3u8") or p:match("ttvnw%.net") then
-        local chan = twitch_login or mp.get_opt("twitch_channel")
-        if not chan or chan == "" then
-            chan = (mp.get_property("media-title") or "")
-                       :match("^twitch%.tv/([%w_]+)")
-        end
-        if chan and chan ~= "" then
-            return { platform = "twitch", target = chan }
-        end
-    end
-
-    -- Twitch URL handed to mpv directly (streamlink missing).
-    local chan = p:match("^https?://[%w.]*twitch%.tv/([%w_]+)")
-    if chan then return { platform = "twitch", target = chan } end
-
-    return nil
+    -- The second one is a Twitch address mpv opened itself, without streamlink.
+    local login = video.twitch_stream() or video.twitch_channel(p)
+    return login and { platform = "twitch", target = login } or nil
 end
 
 -------------------------------------------------------------- helper process
 
 local function stop_helper()
-    if helper then
-        mp.abort_async_command(helper)
-        helper = nil
-    end
+    -- Asked to end, not killed: it has a yt-dlp of its own to take down.
+    if helper then spawn.stop(helper) end
+    helper, helper_ended = nil, nil
     if poll_timer then poll_timer:kill(); poll_timer = nil end
     if stop_translate then stop_translate() end
-    if path then os.remove(path) end
+    if path then
+        os.remove(path)
+        os.remove(path .. ".err")
+    end
     path, read_pos, pending = nil, 0, ""
     msgs, vod, cursor = {}, false, 0
     -- The line numbering belongs to one file, so it restarts with it.
@@ -775,19 +737,16 @@ local function note_lag(arrival, post)
     if lag_warmup_until and arrival < lag_warmup_until then return end
     local v = arrival - post
     if v < 0 or v > LAG_CAP then return end
-    lag_samples[#lag_samples + 1] = { t = arrival, v = v }
-    -- The rolling window IS the hysteresis: the estimate falls only when a
-    -- high sample ages out of it, so no extra smoothing is needed (an earlier
-    -- exponential decay just fought the window).
-    local cut, keep, worst = arrival - LAG_WINDOW, {}, 0
-    for i = 1, #lag_samples do
-        local sm = lag_samples[i]
-        if sm.t >= cut then
-            keep[#keep + 1] = sm
-            if sm.v > worst then worst = sm.v end
-        end
+    -- The worst lag of the last LAG_WINDOW seconds. A sample that a later one
+    -- reaches can never be the worst again, so only falling values are kept and
+    -- the first one is it. The window is what makes the delay fall slowly, so
+    -- no extra smoothing is needed.
+    while lag_samples[1] and lag_samples[#lag_samples].v <= v do
+        lag_samples[#lag_samples] = nil
     end
-    lag_samples = keep
+    lag_samples[#lag_samples + 1] = { t = arrival, v = v }
+    while lag_samples[1].t < arrival - LAG_WINDOW do table.remove(lag_samples, 1) end
+    local worst = lag_samples[1].v
     -- No measurable lag means nothing to smooth: Twitch IRC stamps arrival ==
     -- post, so `worst` is exactly 0 there and it must stay at CHAT_DELAY.
     -- Without this the margin alone would put a 2 s delay on realtime chat.
@@ -891,6 +850,8 @@ end
 -- in one poll.
 local function poll()
     if not path or far_ahead() then return end
+    -- A recording's chat is read to its end long before the video is over.
+    if helper_ended and read_pos >= helper_ended then return end
     local fh = io.open(path, "r")
     if not fh then return end
     fh:seek("set", read_pos)
@@ -899,36 +860,14 @@ local function poll()
         local chunk = fh:read(CHUNK)
         if not chunk or chunk == "" then break end
         read_pos = read_pos + #chunk
-        pending  = pending .. chunk
-        while true do
-            local nl = pending:find("\n", 1, true)
-            if not nl then break end
-            local line = pending:sub(1, nl - 1)
-            pending = pending:sub(nl + 1)
-            if line ~= "" then
-                line_no = line_no + 1
-                ingest(line, line_no)
-            end
-        end
+        pending  = each_line(pending .. chunk, function(line)
+            line_no = line_no + 1
+            ingest(line, line_no)
+        end)
         passes = passes + 1
         if far_ahead() then break end
     end
     fh:close()
-    -- Only now is the batch complete, so only now can the anchor be the
-    -- newest message in it rather than the oldest.
-end
-
--- mpv launched from the browser's native-messaging host inherits the browser's
--- environment, which does NOT contain ~/.local/bin. Resolve by absolute path
--- and only fall back to a PATH lookup.
-local function helper_cmd()
-    local home = os.getenv("HOME") or ""
-    for _, cand in ipairs({ home .. "/.local/bin/mpv-chat-source",
-                            "/usr/local/bin/mpv-chat-source" }) do
-        local info = utils.file_info(cand)
-        if info and info.is_file then return cand end
-    end
-    return "mpv-chat-source"
 end
 
 local function start_helper()
@@ -941,31 +880,23 @@ local function start_helper()
     anchor_a, anchor_pos, last_show_at = nil, nil, nil
     lag_samples, smooth_delay, lag_warmup_until = {}, 0, nil
 
-    local exe  = helper_cmd()
-    local args = { exe, "--out", path, source.platform, source.target }
+    local exe  = spawn.helper("mpv-chat-source")
+    local errs = path .. ".err"
     msg.info("starting chat source: " .. exe .. " " ..
              source.platform .. " " .. source.target)
-    local h
-    h = mp.command_native_async({
-        name = "subprocess",
-        args = args,
-        playback_only = false,
-        capture_stdout = false,
-        capture_stderr = true,
-    }, function(success, res, err)
-        -- `helper` is nil'd/replaced when we abort on purpose (mode change or
-        -- stream switch); anything but the live handle is not a real failure.
-        if h ~= helper then return end
-        local detail = err or (res and res.error_string) or "?"
-        local code   = res and res.status
+    -- Not mpv's `subprocess`, which copies the player's page tables, see
+    -- script-modules/spawn.lua, and can only kill what it started.
+    helper_ended = nil
+    helper = spawn.start({ exe, "--out", path, source.platform, source.target },
+                         { stderr = errs, done = function(code)
         -- The helper's last line says why it stopped: its own reason, or the
         -- last line of a Python traceback.
-        local stderr = ""
-        for l in ((res and res.stderr) or ""):gmatch("[^\n]+") do stderr = l end
+        local stderr = spawn.last_line(errs)
         -- Lines poll() has not read yet count as chat: a whole VOD chat can
         -- arrive and the helper exit between two polls.
         local info = path and utils.file_info(path)
-        local got  = #msgs > 0 or (info and info.size > 0)
+        helper_ended = info and info.size or 0
+        local got  = #msgs > 0 or helper_ended > 0
         -- A clean exit is NOT a failure. A YouTube VOD's replay chat is a
         -- FINITE download: yt-dlp fetches the whole live_chat.json, renames
         -- it and exits, so the helper reaches EOF and exits 0 -- minutes in,
@@ -976,15 +907,14 @@ local function start_helper()
         -- handle, and letting a mode cycle restart it would reset the buffer
         -- and re-download the entire chat.
         if got then
-            if success and code == 0 then
+            if code == 0 then
                 msg.info("chat source finished, whole chat buffered")
             else
                 -- Broke off after chat had come: what came stays on screen.
-                msg.error("chat source failed: " .. tostring(detail) ..
-                          " status=" .. tostring(code) .. " " .. stderr)
+                msg.error("chat source failed: status " .. code .. " " .. stderr)
                 if mode ~= "off" then
-                    mp.osd_message("Chat source failed: " .. tostring(detail) ..
-                                   (stderr ~= "" and ("\n" .. stderr) or ""), 6)
+                    mp.osd_message("Chat source failed: " ..
+                                   (stderr ~= "" and stderr or "status " .. code), 6)
                 end
             end
             return
@@ -993,12 +923,10 @@ local function start_helper()
         -- download several times. The panel says why instead of "connecting"
         -- for ever, and with `helper` cleared the next F10 starts a new try.
         local why
-        if success and code == 0 then
+        if code == 0 then
             why = "the chat had no messages"
-        elseif stderr ~= "" then
-            why = stderr
         else
-            why = "status " .. tostring(code) .. " " .. tostring(detail)
+            why = stderr ~= "" and stderr or "status " .. code
         end
         msg.warn("chat source gave up: " .. why)
         if poll_timer then poll_timer:kill(); poll_timer = nil end
@@ -1006,8 +934,11 @@ local function start_helper()
         source.failed = why
         dirty = true
         if mode ~= "off" then render() end
-    end)
-    helper = h
+    end })
+    if not helper then
+        source.failed = "mpv-chat-source did not start"
+        return
+    end
 
     poll_timer = mp.add_periodic_timer(POLL, function()
         poll()
@@ -1018,17 +949,6 @@ local function start_helper()
 end
 
 ----------------------------------------------------------------- translation
-
-local function tr_cmd()
-    local home = os.getenv("HOME") or ""
-    for _, cand in ipairs({ home .. "/mpv-config/bin/mpv-chat-translate",
-                            home .. "/.local/bin/mpv-chat-translate",
-                            "/usr/local/bin/mpv-chat-translate" }) do
-        local info = utils.file_info(cand)
-        if info and info.is_file then return cand end
-    end
-    return "mpv-chat-translate"
-end
 
 -- One property carries the whole translation state, because render() cannot:
 -- it early-returns while chat is hidden, and translation keeps running there.
@@ -1043,11 +963,12 @@ end
 
 stop_translate = function()
     tr_on = false
-    if tr_handle then
-        mp.abort_async_command(tr_handle)
-        tr_handle = nil
+    if tr_handle then spawn.kill(tr_handle) end
+    tr_handle = nil
+    if tr_path then
+        os.remove(tr_path)
+        os.remove(tr_path .. ".err")
     end
-    if tr_path then os.remove(tr_path) end
     if pos_path then os.remove(pos_path) end
     if tr_title_path then os.remove(tr_title_path) end
     tr_path, pos_path, tr_read, tr_pending = nil, nil, 0, ""
@@ -1086,12 +1007,7 @@ tr_poll = function()
     fh:close()
     if not chunk or chunk == "" then return end
     tr_read = tr_read + #chunk
-    tr_pending = tr_pending .. chunk
-    while true do
-        local nl = tr_pending:find("\n", 1, true)
-        if not nl then break end
-        local line = tr_pending:sub(1, nl - 1)
-        tr_pending = tr_pending:sub(nl + 1)
+    tr_pending = each_line(tr_pending .. chunk, function(line)
         local rec = utils.parse_json(line)
         if type(rec) == "table" and tonumber(rec.n) and type(rec.en) == "string"
            and rec.en ~= "" then
@@ -1121,7 +1037,7 @@ tr_poll = function()
                 end
             end
         end
-    end
+    end)
     if tr_count ~= before then publish_translate() end
 end
 
@@ -1146,7 +1062,7 @@ local function start_translate()
     tr_title_path, tr_title_en = path .. ".title", nil
     os.remove(tr_path)
     tr_read, tr_pending, pos_next = 0, "", 0
-    local exe  = tr_cmd()
+    local exe  = spawn.helper("mpv-chat-translate")
     local args = { exe, "--in", path, "--out", tr_path,
                    "--pos-file", pos_path,
                    "--parent-pid", tostring(utils.getpid()),
@@ -1169,34 +1085,28 @@ local function start_translate()
         args[#args + 1] = gloss
     end
     msg.info("starting chat translator: " .. exe)
-    local h
-    h = mp.command_native_async({
-        name = "subprocess",
-        args = args,
-        playback_only = false,
-        capture_stdout = false,
-        capture_stderr = true,
-    }, function(success, res, err)
-        if h ~= tr_handle then return end
-        local code = res and res.status
-        if success and code == 0 then
+    local errs = tr_path .. ".err"
+    tr_handle = spawn.start(args, { stderr = errs, done = function(code)
+        -- Released on purpose, unlike the chat source's handle: a restart costs
+        -- nothing here because the sidecar is rebuilt from the same line
+        -- numbers, while a stale handle would silently refuse one.
+        tr_handle = nil
+        local stderr = spawn.last_line(errs)
+        if code == 0 then
             msg.info("chat translator stopped")
-            -- Released on purpose, unlike the chat source's handle: a restart
-            -- costs nothing here because the sidecar is rebuilt from the same
-            -- line numbers, while a stale handle would silently refuse one.
-            tr_handle = nil
             return
         end
-        local stderr = ((res and res.stderr or ""):match("[^\n]*\n?$")) or ""
-        msg.error("chat translator failed: " .. tostring(err or code) .. " " .. stderr)
+        msg.error("chat translator failed: status " .. code .. " " .. stderr)
         mp.osd_message("Chat translation failed: " ..
-                       tostring(err or (res and res.error_string) or code) ..
-                       (stderr ~= "" and ("\n" .. stderr) or ""), 6)
-        tr_on, tr_handle = false, nil
+                       (stderr ~= "" and stderr or "status " .. code), 6)
+        tr_on = false
         publish_translate()
         dirty = true
-    end)
-    tr_handle = h
+    end })
+    if not tr_handle then
+        tr_on = false
+        mp.osd_message("Chat translation did not start", 6)
+    end
 end
 
 -- `announce` false when the subtitle feature is what turned this on or off, so
@@ -1229,9 +1139,6 @@ local function set_translate(on, announce)
     render()
 end
 
---------------------------------------------------------------------- render
-
-
 ------------------------------------------------------------------- emotes
 
 local CACHE_DIR = (os.getenv("XDG_CACHE_HOME")
@@ -1248,13 +1155,13 @@ ANIM_MAX = #OV_IDS
 
 local emote_known    = {}     -- url -> meta table, or false for "not cached"
 local emote_pending  = {}     -- url -> true, waiting to be fetched
+local emote_asked    = {}     -- url -> when it was last fetched
 local emote_inflight = false
 local ov_active      = {}     -- overlay id -> placement signature
 local anim_slots     = {}     -- overlay id -> everything anim_tick needs
 local anim_timer     = nil
-local anim_refreshed = {}     -- url -> true, v1 cache entry re-fetched once
 
--- djb2, byte-for-byte identical to cache_key() in ~/.local/bin/mpv-chat-emote.
+-- djb2, byte-for-byte identical to cache_key() in bin/mpv-chat-emote.
 -- No bit ops on purpose: h*33 stays below 2^53 so it is exact in Lua doubles.
 local function key_for(url)
     local h = 5381
@@ -1264,14 +1171,6 @@ local function key_for(url)
     local safe = url:gsub("[^A-Za-z0-9]+", "_")
     if #safe > 120 then safe = safe:sub(#safe - 119) end
     return string.format("%s_%08x", safe, math.floor(h))
-end
-
-local function emote_cmd()
-    local home = os.getenv("HOME") or ""
-    local cand = home .. "/.local/bin/mpv-chat-emote"
-    local info = utils.file_info(cand)
-    if info and info.is_file then return cand end
-    return "mpv-chat-emote"
 end
 
 -- Cached meta, or nil after queueing a background fetch. Never blocks: an
@@ -1323,14 +1222,9 @@ end
 -- Ask for a URL to exist in the cache; queues a background fetch on a miss.
 want_emote = function(url)
     local m = emote_meta(url)
-    if m == nil then
-        emote_pending[url] = true
-    elseif m.stale and not anim_refreshed[url] then
-        -- Once per session only: a URL that keeps failing to re-decode must
-        -- not be re-queued on every single message that mentions it.
-        anim_refreshed[url] = true
-        emote_pending[url] = true
-    end
+    if m and not m.stale then return end
+    local asked = emote_asked[url]
+    if not asked or mp.get_time() - asked > EMOTE_RETRY then emote_pending[url] = true end
 end
 
 pump_fetch = function()
@@ -1339,11 +1233,12 @@ pump_fetch = function()
     for url in pairs(emote_pending) do
         batch[#batch + 1] = url
         emote_pending[url] = nil
+        emote_asked[url] = mp.get_time()
         if #batch >= FETCH_BATCH then break end
     end
     if #batch == 0 then return end
 
-    local args = { emote_cmd() }
+    local args = { spawn.helper("mpv-chat-emote") }
     for _, u in ipairs(batch) do args[#args + 1] = u end
     -- Not mpv's `subprocess`: this runs all through a video, and each of those
     -- copies the player's page tables, see script-modules/spawn.lua.
@@ -1672,7 +1567,7 @@ local function waiting_rows(cols)
     return rows
 end
 
-function render()
+render = function()
     dirty = false
     if not overlay then return end
     if mode == "off" and alpha >= 255 then
@@ -2001,7 +1896,7 @@ end
 local function write_box()
     local fh = io.open(BOX_FILE, "w")
     if not fh then
-        os.execute(string.format("mkdir -p %q", BOX_FILE:match("^(.*)/")))
+        spawn.wait({ "mkdir", "-p", (BOX_FILE:match("^(.*)/")) })
         fh = io.open(BOX_FILE, "w")
     end
     if not fh then return end
@@ -2406,10 +2301,6 @@ box_by_hand()
 mp.register_event("file-loaded", function()
     stop_helper()
     tr_forced = nil
-    -- One handover belongs to one file. Taken here rather than in the message
-    -- handler because detect_source runs again later, from the chat key and
-    -- from a seek, long after the title it used to read has been replaced.
-    twitch_login, twitch_next = twitch_next, nil
     source = detect_source()
     if source then
         -- Going stream -> stream keeps the layout the user chose, so switching

@@ -26,11 +26,13 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 CACHE = os.path.join(
     os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
     "mpv-chat-emotes")
 TIMEOUT = 30
+WORKERS = 4                # emotes at once, most of the time is waiting
 MAX_BYTES = 4 * 1024 * 1024
 CACHE_VERSION = 2          # bump to force a re-decode of every cached emote
 MAX_FPS = 25               # emotes are decoded at native fps up to this
@@ -134,8 +136,7 @@ def one(url):
             and cached_version(meta) == CACHE_VERSION):
         return
     data = fetch(url)
-    tmpd = tempfile.mkdtemp(dir=CACHE)
-    try:
+    with tempfile.TemporaryDirectory(dir=CACHE) as tmpd:
         raw = os.path.join(tmpd, "in")
         with open(raw, "wb") as f:
             f.write(data)
@@ -168,29 +169,26 @@ def one(url):
         if n == 1:
             fps = 0.0
         # Publish atomically. mpv reads the .bgra directly while compositing,
-        # and thumbfast's source warns that overwriting a file mid-read can
-        # crash the player -- so rename in, never write in place.
+        # and overwriting a file mid-read can crash the player -- so rename in,
+        # never write in place.
         with open(os.path.join(tmpd, "m.json"), "w") as f:
             json.dump({"w": w, "h": h, "n": n, "fps": round(fps, 3),
                        "v": CACHE_VERSION}, f)
         os.replace(out, bgra)
         os.replace(os.path.join(tmpd, "m.json"), meta)
-    finally:
-        for leftover in os.listdir(tmpd):
-            try:
-                os.remove(os.path.join(tmpd, leftover))
-            except OSError:
-                pass
-        os.rmdir(tmpd)
+
+
+def try_one(url):
+    try:
+        one(url)
+    except Exception:
+        pass
 
 
 def main():
     os.makedirs(CACHE, exist_ok=True)
-    for url in sys.argv[1:]:
-        try:
-            one(url)
-        except Exception:
-            pass
+    with ThreadPoolExecutor(WORKERS) as pool:
+        pool.map(try_one, sys.argv[1:])
 
 
 if __name__ == "__main__":
