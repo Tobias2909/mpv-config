@@ -78,6 +78,7 @@ import concurrent.futures
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -687,8 +688,12 @@ def prune():
     for name in os.listdir(CACHE):
         path = os.path.join(CACHE, name)
         try:
-            if os.path.isfile(path) and os.path.getatime(path) < limit and \
-                    os.path.getmtime(path) < limit:
+            if os.path.getmtime(path) >= limit:
+                continue
+            # the working folder of a run that was killed
+            if name.startswith("tmp-"):
+                shutil.rmtree(path, ignore_errors=True)
+            elif os.path.isfile(path) and os.path.getatime(path) < limit:
                 os.remove(path)
         except OSError:
             pass

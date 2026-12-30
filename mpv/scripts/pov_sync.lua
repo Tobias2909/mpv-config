@@ -249,16 +249,6 @@ local function publish()
                                                    away = away, screen = o.screen })
 end
 
-local function helper_cmd()
-    local home = os.getenv("HOME") or ""
-    for _, cand in ipairs({ home .. "/.local/bin/mpv-pov-sync",
-                            "/usr/local/bin/mpv-pov-sync" }) do
-        local info = utils.file_info(cand)
-        if info and info.is_file then return cand end
-    end
-    return "mpv-pov-sync"
-end
-
 local function read_file(path)
     local f = io.open(path, "rb")
     if not f then return nil end
@@ -980,6 +970,7 @@ local function hear(k)
     if k == away and second then
         mp.set_property("aid", "no")
         second:set("volume", mp.get_property_number("volume", 100))
+        second:set("volume-gain", mp.get_property_number("volume-gain", 0))
         second:set("mute", mp.get_property_bool("mute"))
     else
         if second then second:set("mute", true) end
@@ -1078,6 +1069,7 @@ local function start_second(k)
         "--demuxer-max-bytes=" .. o.cache_mib .. "MiB",
         "--demuxer-max-back-bytes=" .. o.cache_mib .. "MiB",
         ("--volume=%g"):format(mp.get_property_number("volume", 100)),
+        ("--volume-gain=%g"):format(mp.get_property_number("volume-gain", 0)),
         "--mute=" .. (k == heard and (mp.get_property("mute") or "no") or "yes"),
     }
     for a in o.screen_args:gmatch("%S+") do args[#args + 1] = a end
@@ -1536,7 +1528,7 @@ end
 start_job = function()
     if job then again = true; return end
     spawn.wait({ "mkdir", "-p", RUN })
-    local args = { helper_cmd() }
+    local args = { spawn.helper("mpv-pov-sync") }
     for k, v in pairs(mp.get_property_native("ytdl-raw-options") or {}) do
         args[#args + 1] = "--raw"
         args[#args + 1] = k .. "=" .. v
@@ -1695,10 +1687,13 @@ mp.add_hook("on_unload", 50, function()
     end
 end)
 
--- while the other screen's view is heard, its sound follows this one's
-mp.observe_property("volume", "number", function(_, v)
-    if second and heard == away and v then second:set("volume", v) end
-end)
+-- while the other screen's view is heard, its sound follows this one's: the
+-- volume, and the gain loudness.lua set for this session
+for _, name in ipairs({ "volume", "volume-gain" }) do
+    mp.observe_property(name, "number", function(_, v)
+        if second and heard == away and v then second:set(name, v) end
+    end)
+end
 mp.observe_property("mute", "bool", function(_, m)
     if second and heard == away then second:set("mute", m) end
 end)
