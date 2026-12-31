@@ -11,6 +11,10 @@
 -- itself is the language probe, and that only reads what yt-dlp said about the
 -- video when mpv opened it.
 --
+-- THREE STEPS. The first press starts, the second one stops the work and leaves
+-- the finished lines on screen, the third one takes them away. One key does
+-- this for the video and the chat, another one for the video alone, see press().
+--
 -- WHY A NATIVE SUBTITLE TRACK RATHER THAN AN OSD OVERLAY. The chat overlay's
 -- "beside" mode shrinks the video with video-margin-ratio-right. Subtitles
 -- drawn by mpv live in the video rectangle and follow that shrink for free,
@@ -190,11 +194,17 @@ local function our_sid()
     return nil
 end
 
+-- Whether the chat goes along with what happens here, which the last key pressed
+-- decides.
+local with_chat = true
+
 -- Publish progress so other scripts can show it without either side knowing
--- anything about the other. The key cheat sheet reads this; nothing writes back.
+-- anything about the other. The key cheat sheet reads this, and the chat overlay
+-- follows it while `chat` is true; nothing writes back.
 local function publish()
     if not job then
-        mp.set_property_native("user-data/translate_subs", { state = "off" })
+        mp.set_property_native("user-data/translate_subs",
+                               { state = "off", chat = with_chat })
         return
     end
     local pct = 0
@@ -203,6 +213,7 @@ local function publish()
     end
     mp.set_property_native("user-data/translate_subs", {
         state = job.state or "starting",
+        chat = with_chat,
         download_pct = job.download_pct or 0,
         covered = job.covered or 0,
         duration = job.duration or 0,
@@ -307,49 +318,8 @@ local function stop(quiet)
     publish()
 end
 
--- Publish the playback position for the worker, and pick up new cues.
-local function poll()
-    if not job then return end
-
-    local pos = mp.get_property_number("time-pos")
-    if pos then
-        job.last_pos = pos
-        local f = io.open(job.pos .. ".tmp", "w")
-        if f then
-            f:write(string.format("%.3f", pos))
-            f:close()
-            os.rename(job.pos .. ".tmp", job.pos)
-        end
-    end
-
-    -- status is advisory only; the subtitle file is the real output
-    local raw = read_file(job.srt .. ".status")
-    if raw then
-        local ok, st = pcall(utils.parse_json, raw)
-        if ok and type(st) == "table" then
-            if st.state == "failed" and not job.reported then
-                job.reported = true
-                msg.error("translate worker failed: " .. tostring(st.error))
-                mp.osd_message("Translation failed: " .. tostring(st.error), 6)
-                stop(true)
-                return
-            end
-            job.cues = tonumber(st.cues) or job.cues
-            job.state = st.state or job.state
-            job.covered = tonumber(st.covered) or job.covered
-            job.duration = tonumber(st.duration) or job.duration
-            job.download_pct = tonumber(st.download_pct) or job.download_pct
-            job.ahead = tonumber(st.ahead) or job.ahead
-            job.title = st.title or job.title
-            if type(st.title_en) == "string" and st.title_en ~= "" then
-                job.title_en = st.title_en
-                refresh_title()
-            end
-        end
-    end
-
-    publish()
-
+-- Pick up the cues the worker has written.
+local function take_lines()
     local info = utils.file_info(job.srt)
     if not info or info.size == 0 then return end
 
@@ -384,6 +354,74 @@ local function poll()
     job.waiting = nil
 end
 
+-- End the work and leave the finished lines on screen. False when there are
+-- none yet.
+local function halt()
+    if job.handle then spawn.kill(job.handle) end
+    os.remove(WORKER_ERR)
+    os.remove(job.pos)
+    take_lines()
+    if not job.added then return false end
+    -- What was written since the last reload comes in without the usual wait.
+    job.state, job.last_reload = "stopped", -math.huge
+    publish()
+    return true
+end
+
+-- Publish the playback position for the worker, and pick up new cues. Goes on
+-- once the work is stopped: stop() wants the last position, and lines written
+-- while another subtitle track was selected are still to be loaded.
+local function poll()
+    if not job then return end
+
+    local pos = mp.get_property_number("time-pos")
+    if pos then job.last_pos = pos end
+    if job.state == "stopped" then
+        take_lines()
+        return
+    end
+    if pos then
+        local f = io.open(job.pos .. ".tmp", "w")
+        if f then
+            f:write(string.format("%.3f", pos))
+            f:close()
+            os.rename(job.pos .. ".tmp", job.pos)
+        end
+    end
+
+    -- status is advisory only; the subtitle file is the real output
+    local raw = read_file(job.srt .. ".status")
+    if raw then
+        local ok, st = pcall(utils.parse_json, raw)
+        if ok and type(st) == "table" then
+            if st.state == "failed" and not job.reported then
+                job.reported = true
+                msg.error("translate worker failed: " .. tostring(st.error))
+                local kept = halt()
+                if not kept then stop(true) end
+                mp.osd_message("Translation failed: " .. tostring(st.error) ..
+                               (kept and "\nThe finished lines stay." or ""), 6)
+                return
+            end
+            job.cues = tonumber(st.cues) or job.cues
+            job.state = st.state or job.state
+            job.covered = tonumber(st.covered) or job.covered
+            job.duration = tonumber(st.duration) or job.duration
+            job.download_pct = tonumber(st.download_pct) or job.download_pct
+            job.ahead = tonumber(st.ahead) or job.ahead
+            job.title = st.title or job.title
+            if type(st.title_en) == "string" and st.title_en ~= "" then
+                job.title_en = st.title_en
+                refresh_title()
+            end
+        end
+    end
+
+    publish()
+
+    take_lines()
+end
+
 local function start()
     local url = mp.get_property("path")
     local id  = video.youtube_id(url)
@@ -410,6 +448,10 @@ local function start()
     local pos = mp.get_property_number("time-pos") or 0
     local f = io.open(job.pos, "w")
     if f then f:write(string.format("%.3f", pos)) f:close() end
+
+    -- The status of the run before. If that one failed, poll() would take it
+    -- for this one's until the worker writes its own.
+    os.remove(job.srt .. ".status")
 
     local args = { spawn.helper("mpv-translate-source"), url,
                    "--out", job.srt,
@@ -469,15 +511,21 @@ local function start()
     timer = mp.add_periodic_timer(o.poll, poll)
 end
 
-local function toggle()
-    if job then
+-- start -> stopped, the finished lines stay -> off. A video that is translated to
+-- its end has nothing left to stop and goes straight to off.
+local function press(chat_too)
+    with_chat = chat_too
+    if not job then
+        if eligible == false then
+            mp.osd_message("This video is not marked as Japanese. Starting anyway.", 3)
+        end
+        start()
+    elseif job.state == "stopped" or job.state == "done" or not halt() then
         stop(false)
-        return
+    else
+        mp.osd_message("Translation stopped, the finished lines stay.\n" ..
+                       "Press again to remove them.", 4)
     end
-    if eligible == false then
-        mp.osd_message("This video is not marked as Japanese. Starting anyway.", 3)
-    end
-    start()
 end
 
 --------------------------------------------------------------------- events
@@ -498,4 +546,5 @@ mp.observe_property("user-data/chat_translate", "native", refresh_title)
 mp.register_event("end-file", function() stop(true) end)
 mp.register_event("shutdown", function() stop(true) end)
 
-mp.add_key_binding(nil, "toggle", toggle)
+mp.add_key_binding(nil, "toggle", function() press(true) end)
+mp.add_key_binding(nil, "toggle-video", function() press(false) end)

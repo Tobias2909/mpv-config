@@ -31,7 +31,8 @@ tuning.
   included, with the chat layout and the subtitle language picked for it
 * **Real emotes** from Twitch, 7TV, BTTV, FFZ and YouTube, animated
 * **Japanese to English subtitles** recognised and translated locally on the GPU, ahead of the
-  playback position (F12)
+  playback position (F12 with the chat, Alt+F12 without). Pressed again it stops and keeps the
+  finished lines, and once more removes them
 * **Japanese chat in English** while it scrolls (Shift+F12). Video titles are translated too
 * **SponsorBlock** skips sponsors, self promotion and intros and marks every other segment on the
   seek bar. The server never learns which video is playing

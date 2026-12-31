@@ -41,8 +41,9 @@ local DESC = {
     ["box corner"] = "Drag sizes a picture in picture box",
     F10 = "Chat: off -> beside -> over (streams), retry if failed",
     F11 = "Chat emote animation on/off",
-    F12 = "Japanese to English subtitles (YouTube)",
-    ["Shift+F12"] = "Japanese chat to English (F12 too)",
+    F12 = "Japanese to English, video and chat",
+    ["Alt+F12"] = "Japanese to English, video only",
+    ["Shift+F12"] = "Japanese to English, chat only",
     UP = "Volume +5",
     DOWN = "Volume -5",
     ["+"] = "Speed +10%   (also KP_ADD)",
@@ -110,6 +111,7 @@ local function translate_state()
     end
     if t.state == "loading" or t.state == "starting" then return "starting up" end
     if t.state == "failed" then return "failed" end
+    if t.state == "stopped" then return string.format("stopped, %d lines stay", cues) end
     if t.state == "done" then
         return string.format("whole video done, %d lines", cues)
     end
@@ -142,12 +144,13 @@ local function translate_lines()
         running = "transcribing and translating now",
         idle = "caught up, waiting for playback to move on",
         done = "finished, the whole video is transcribed",
+        stopped = "stopped, the finished lines stay",
         orphaned = "stopped, the player went away",
         failed = "failed, see the log",
     }
     out[#out + 1] = string.format("%-9s %s", "subs", words[state] or state)
 
-    if state ~= "done" and state ~= "failed" and state ~= "probing" then
+    if state ~= "done" and state ~= "failed" and state ~= "probing" and state ~= "stopped" then
         if ahead > 0 then
             out[#out + 1] = string.format("%-9s %s of subtitles past %s",
                                           "ahead", clock(ahead), clock(pos))
@@ -179,6 +182,7 @@ end
 local function chat_translate_state()
     local c, ja, _, _, _, waiting = chat_state()
     if not c then return "off" end
+    if not c.running then return "stopped, translated lines stay" end
     if ja == 0 then return "on, no japanese yet" end
     -- What is on screen is what can be judged; the totals include chat
     -- buffered hours ahead, which the translator will not touch until
@@ -192,7 +196,9 @@ local function chat_lines()
     if not c then return nil end
     local out = {}
     local doing
-    if ja == 0 then
+    if not c.running then
+        doing = "stopped, what is translated stays in english"
+    elseif ja == 0 then
         doing = "nothing japanese in the chat so far"
     elseif waiting > 0 then
         doing = string.format("%d japanese lines on screen are not translated yet",
@@ -257,7 +263,7 @@ end
 local GROUPS = {
     { "Upscaler / picture", { "F1", "F2", "F6", "F7", "F8", "F5" }, pixel_rate_note },
     { "Playback",           { "F4", "UP", "DOWN", "+", "-", "BS" } },
-    { "Translation",        { "F12", "Shift+F12" }, translation_notes },
+    { "Translation",        { "F12", "Alt+F12", "Shift+F12" }, translation_notes },
     { "Points of view",     { "Shift+F9", "1-9", "Alt+1-9", "0", "p", "Ctrl+1-9", "Ctrl+0", "drag view", "box corner" } },
     { "Queue / loop",       { "F9" } },
     { "Info",               { "F3" } },

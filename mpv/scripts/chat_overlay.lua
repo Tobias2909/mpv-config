@@ -308,12 +308,14 @@ local lag_warmup_until = nil  -- ignore lag samples before this wall clock
 local anchor_pos   = nil   -- playback position that wall-clock maps to
 local poll_timer   = nil
 local fade_timer   = nil
--- Translation. `tr_on` is the live state; `tr_forced` records an explicit key
--- press for the current file, which is what lets the subtitle feature switch
--- translation on without overriding a deliberate choice, and lets chat be
--- translated with no subtitles anywhere in sight.
+-- Translation. `tr_on` shows the English of every message that has one, and the
+-- translator runs while there is a `tr_handle`: with only the first of the two
+-- the work was stopped and what it finished stays. `tr_forced` records an
+-- explicit key press for the current file, which is what lets the subtitle
+-- feature switch translation on without overriding a deliberate choice, and lets
+-- chat be translated with no subtitles anywhere in sight.
 local tr_on        = false
-local tr_forced    = nil   -- nil = follow the subtitle feature, else the choice
+local tr_forced    = nil   -- nil = follow the subtitle feature, true = the key's
 local tr_handle    = nil
 local tr_path      = nil   -- sidecar JSONL of translations
 local tr_read      = 0
@@ -955,14 +957,16 @@ end
 -- Read by keyhelp.lua for the sheet's translation area, and by the harness.
 publish_translate = function()
     mp.set_property_native("user-data/chat_translate",
-                           { on = tr_on, lines = tr_count, seen = line_no,
+                           { on = tr_on, running = tr_handle ~= nil,
+                             lines = tr_count, seen = line_no,
                              japanese = ja_total, english = ja_done,
                              waiting = vis_wait,
                              title_en = tr_title_en or "" })
 end
 
-stop_translate = function()
-    tr_on = false
+-- With `keep` only the work ends, and what is in English already stays that way.
+stop_translate = function(keep)
+    if keep then tr_poll() end      -- what it wrote since the last look
     if tr_handle then spawn.kill(tr_handle) end
     tr_handle = nil
     if tr_path then
@@ -972,7 +976,8 @@ stop_translate = function()
     if pos_path then os.remove(pos_path) end
     if tr_title_path then os.remove(tr_title_path) end
     tr_path, pos_path, tr_read, tr_pending = nil, nil, 0, ""
-    tr_title_path, tr_title_en = nil, nil
+    tr_title_path = nil
+    if not keep then tr_on, tr_title_en = false, nil end
 end
 
 -- Translations are keyed by line number, so the reader is independent of the
@@ -1109,31 +1114,39 @@ local function start_translate()
     end
 end
 
--- `announce` false when the subtitle feature is what turned this on or off, so
--- one key press does not produce two messages on screen.
-local function set_translate(on, announce)
-    if on == tr_on then return end
+-- `goal` is "on", "kept" (stopped, what is translated stays) or "off".
+-- `announce` false when the subtitle feature is what asked for it, so one key
+-- press does not produce two messages on screen.
+local function set_translate(goal, announce)
+    local now = not tr_on and "off" or tr_handle and "on" or "kept"
+    if goal == "kept" and tr_count == 0 then goal = "off" end
+    if goal == now or (goal == "kept" and now == "off") then return end
     -- Translating a chat nobody is looking at would start the source helper,
     -- and with it a chat download, for a file whose chat was switched off on
     -- purpose. F12 reaches this path too, so it has to be handled here rather
     -- than in the key binding.
-    if on and mode == "off" and not path then
+    if goal == "on" and mode == "off" and not path then
         if announce ~= false then
             mp.osd_message("Chat is off. Turn it on with F10 first.", 2)
         end
         return
     end
-    tr_on = on
-    if on then
+    if goal == "on" then
+        tr_on = true
         if not path then start_helper() end
         start_translate()
     else
-        stop_translate()
+        stop_translate(goal == "kept")
     end
     publish_translate()
     if announce ~= false then
-        mp.osd_message("Chat translation: " .. (tr_on and "on (Japanese to English)"
-                                                      or "off"), 2)
+        if goal == "kept" then
+            mp.osd_message("Chat translation stopped, what is translated stays.\n" ..
+                           "Press again for the Japanese.", 4)
+        else
+            mp.osd_message("Chat translation: " .. (tr_on and "on (Japanese to English)"
+                                                          or "off"), 2)
+        end
     end
     dirty = true
     render()
@@ -2396,20 +2409,22 @@ mp.add_key_binding(nil, "toggle-translate", function()
         mp.osd_message(NO_CHAT_MSG, 2)
         return
     end
-    tr_forced = not tr_on
-    set_translate(not tr_on)
+    tr_forced = true
+    set_translate(not tr_on and "on" or tr_handle and "kept" or "off")
 end)
 
 -- Turning on Japanese subtitles turns on Japanese chat translation, because
 -- wanting one and not the other is the unlikely case. It reads the subtitle
 -- feature's published state rather than being called by it, so neither script
--- knows about the other. An explicit key press wins for the rest of the file:
+-- knows about the other. It says in `chat` whether the key was the one for both.
+-- An explicit press of the chat's own key wins for the rest of the file:
 -- translation stays on when subtitles are switched off, and stays off when
 -- they are switched on.
 mp.observe_property("user-data/translate_subs", "native", function(_, v)
     if tr_forced ~= nil or not source then return end
-    local subs_on = type(v) == "table" and v.state ~= nil and v.state ~= "off"
-    set_translate(subs_on and true or false, false)
+    if type(v) ~= "table" or not v.chat then return end
+    set_translate(v.state == "off" and "off" or v.state == "stopped" and "kept" or "on",
+                  false)
 end)
 
 mp.add_key_binding(nil, "toggle-anim", function()
