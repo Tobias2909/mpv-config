@@ -17,6 +17,12 @@ byte offsets change nothing but grow the file. Both sides count non empty lines
 of the same append only file, so the numbering cannot drift; a line one side
 fails to parse simply never gets a translation.
 
+WHY IT STARTS AT THE PLAYHEAD. The replay chat of a twelve hour stream is half a
+million messages. Taken in order, somebody watching the eighth hour waits for
+hundreds of thousands of them before the first one on screen is in English. So
+the file is only indexed, and every single choice of what to translate next is
+made from where the playhead is at that moment, see Chat.next().
+
 WHY MOST MESSAGES NEVER REACH THE MODEL. Chat is short, repetitive and often
 already English. Three filters run before the GPU: no Japanese character at all
 (most of a western stream's chat), the message is nothing but emotes, and an
@@ -63,6 +69,8 @@ if __name__ == "__main__":
     W._reexec_into_venv()
 
 import argparse          # noqa: E402
+import array             # noqa: E402
+import bisect            # noqa: E402
 import json              # noqa: E402
 import re                # noqa: E402
 import signal            # noqa: E402
@@ -198,6 +206,95 @@ def has_ja(text):
     return any(any(lo <= ord(ch) <= hi for lo, hi in JA_TRIGGER) for ch in text)
 
 
+# Rows the panel can show at most, a full height column.
+SCREEN = 40
+# A chat that is still being downloaded and has not reached the playhead shows
+# whatever came last, and none of that stays. It counts as ended there once
+# nothing more came for this many seconds.
+SETTLED = 2.0
+
+
+class Chat:
+    """The chat file as an index: when each message is due and where it stands.
+
+    A message is known by its index here, its line number less one. Only the
+    position in the file is kept, so half a million messages take 9 MB.
+    """
+
+    # The first field of every record, as mpv-chat-source writes it. Read this
+    # way the index of half a million lines takes a fraction of a second.
+    WHEN = re.compile(rb'\{"t": (-?[\d.]+)')
+
+    def __init__(self, path):
+        self.path = path
+        self.file = None
+        self.size = 0                   # bytes indexed, whole lines only
+        self.start = array.array("q")
+        self.when = array.array("d")    # never falls, so it can be bisected
+        self.done = bytearray()
+        self.grew = 0.0
+
+    def read_on(self, limit=1 << 22):
+        """Index what was appended. False when there was nothing new."""
+        # Read as BYTES and keep a byte offset: a text stream's seek only
+        # accepts a cookie from its own tell(), so counting decoded characters
+        # would desynchronise on the first multibyte message.
+        if self.file is None:
+            try:
+                self.file = open(self.path, "rb")
+            except OSError:
+                return False
+        self.file.seek(self.size)
+        piece = self.file.read(limit)
+        piece = piece[:piece.rfind(b"\n") + 1]
+        if not piece:
+            return False
+        # A live message has no time and is due at once: below every playhead.
+        last = self.when[-1] if self.when else float("-inf")
+        at = self.size
+        for raw in piece.splitlines(keepends=True):
+            if raw != b"\n":
+                m = self.WHEN.match(raw)
+                if m:
+                    last = max(last, float(m[1]))
+                self.start.append(at)
+                self.when.append(last)
+                self.done.append(0)
+            at += len(raw)
+        self.size = at
+        self.grew = time.time()
+        return True
+
+    def next(self, pos, ahead, behind):
+        """The message to translate next, or None when nothing is needed now.
+
+        First what is on screen at the playhead, then on to `ahead` seconds in
+        front of it, then back from the screen for whoever scrolls: `behind`
+        seconds of a recording, everything of a live chat.
+        """
+        if not self.when:
+            return None
+        live = self.when[-1] == float("-inf")
+        if not live and self.when[-1] <= pos and time.time() - self.grew < SETTLED:
+            return None
+        shown = max(0, bisect.bisect_right(self.when, pos) - SCREEN)
+        i = self.done.find(0, shown, bisect.bisect_right(self.when, pos + ahead))
+        if i < 0:
+            back = 0 if live else bisect.bisect_left(self.when, pos - behind)
+            i = self.done.rfind(0, back, shown) if back < shown else -1
+        return i if i >= 0 else None
+
+    def record(self, i):
+        """The message itself, or None for a line that is none."""
+        self.file.seek(self.start[i])
+        try:
+            rec = json.loads(self.file.readline().decode("utf-8", "replace"))
+        except ValueError:
+            return None
+        ok = isinstance(rec, dict) and isinstance(rec.get("text"), str)
+        return rec if ok else None
+
+
 class Batcher:
     """Collects text segments, translates them in one call, writes the lines.
 
@@ -278,7 +375,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--in", dest="src", required=True, help="chat JSONL to follow")
     ap.add_argument("--out", required=True, help="sidecar JSONL of translations")
-    ap.add_argument("--pos-file", default="", help="file the player writes time-pos into")
+    ap.add_argument("--pos-file", required=True,
+                    help="file the player writes time-pos into")
     ap.add_argument("--parent-pid", type=int, default=0)
     ap.add_argument("--mt-model", default="entai2965/sugoi-v4-ja-en-ctranslate2")
     ap.add_argument("--device", default="cuda")
@@ -286,7 +384,9 @@ def main():
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--flush-after", type=float, default=0.3)
     ap.add_argument("--lookahead", type=float, default=120.0,
-                    help="on a VOD, stop reading this far ahead of playback")
+                    help="on a VOD, translate this far ahead of playback")
+    ap.add_argument("--behind", type=float, default=600.0,
+                    help="and this far back, for scrolling up")
     ap.add_argument("--poll", type=float, default=0.2)
     ap.add_argument("--title", default="",
                     help="video title to translate once, before the chat")
@@ -326,9 +426,9 @@ def main():
     out = open(opts.out, "a", encoding="utf-8", buffering=1)
     batch = Batcher(out, translate, size=opts.batch, flush_after=opts.flush_after)
 
-    read_pos, pending, line_no = 0, b"", 0
+    chat = Chat(opts.src)
+    pos = None
     seen = skipped = 0
-    held = None            # a VOD record read but not yet due, kept for later
     last_report = time.time()
 
     while not stop["now"]:
@@ -336,56 +436,31 @@ def main():
             log("player gone, stopping")
             break
 
-        pos = W.read_pos(opts.pos_file) if opts.pos_file else None
+        grew = chat.read_on()
 
-        # A VOD's replay chat downloads hours faster than realtime. Reading it
-        # all would translate a whole stream's chat up front, so reading stops
-        # while the newest record sits further than `lookahead` ahead of the
-        # playhead and resumes as playback catches up. Live chat has no
-        # runahead and is never held.
-        if held is not None:
-            when, n, rec = held
-            if pos is None or when <= pos + opts.lookahead:
-                handle(rec, n, batch, glossary)
-                held = None
+        # The player writes the file anew every second, so it can be empty for a
+        # moment. That is no news about the playhead: the last one counts.
+        now = W.read_pos(opts.pos_file)
+        if now is not None:
+            pos = now
 
-        if held is None:
-            # Read as BYTES and keep a byte offset: a text stream's seek only
-            # accepts a cookie from its own tell(), so counting decoded
-            # characters would desynchronise on the first multibyte message.
-            try:
-                fh = open(opts.src, "rb")
-            except OSError:
-                fh = None
-            if fh:
-                fh.seek(read_pos)
-                chunk = fh.read(262144)
-                fh.close()
-                if chunk:
-                    read_pos += len(chunk)
-                    pending += chunk
-                while b"\n" in pending and held is None:
-                    raw, pending = pending.split(b"\n", 1)
-                    if not raw:
-                        continue
-                    line = raw.decode("utf-8", "replace")
-                    line_no += 1
-                    try:
-                        rec = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(rec, dict) or not isinstance(rec.get("text"), str):
-                        continue
-                    seen += 1
-                    when = rec.get("t")
-                    if when is not None and pos is not None \
-                       and float(when) > pos + opts.lookahead:
-                        held = (float(when), line_no, rec)   # when, n, record
-                        break
-                    if not handle(rec, line_no, batch, glossary):
-                        skipped += 1
+        # One batch at most, then the playhead is looked at again: after a seek
+        # the messages there come next.
+        found = 0
+        while pos is not None and found < opts.batch:
+            i = chat.next(pos, opts.lookahead, opts.behind)
+            if i is None:
+                break
+            chat.done[i] = 1
+            found += 1
+            rec = chat.record(i)
+            if rec is None:
+                continue
+            seen += 1
+            if not handle(rec, i + 1, batch, glossary):
+                skipped += 1
 
-        if batch.due() or (stop["now"] and batch.jobs):
+        if batch.due():
             batch.flush()
 
         if time.time() - last_report > 60 and seen:
@@ -393,7 +468,8 @@ def main():
                 % (seen, batch.done, skipped, batch.hits))
             last_report = time.time()
 
-        time.sleep(opts.poll)
+        if not found and not grew:
+            time.sleep(opts.poll)
 
     batch.flush()
     out.close()
@@ -434,13 +510,14 @@ def handle(rec, n, batch, glossary):
                 todo.append((idx, src))
             else:
                 part["t"] = src
+                rewritten = True
     if not todo:
         # Nothing for the model. A message with no Japanese in it is left
         # alone entirely, which is what keeps an English chat free: emitting
         # nothing means the player keeps drawing the original text. The one
         # exception is a message the rewrites above already turned into
-        # English on their own, a laughter or applause run, which is emitted
-        # without ever touching the GPU.
+        # English on their own, a laughter or applause run or nothing but
+        # names, which is emitted without ever touching the GPU.
         if any_text and rewritten:
             batch.add(n, parts, [])
         return False

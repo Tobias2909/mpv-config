@@ -240,7 +240,7 @@ local TR_BATCH     = 16
 local TR_FLUSH     = 0.3
 -- A VOD's replay chat downloads hours faster than realtime; translating all of
 -- it up front would spend gpu minutes on chat nobody has reached yet. The
--- translator stops reading this far ahead of the playhead, which it learns
+-- translator works this far ahead of the playhead and no further, and learns it
 -- from the position file written below.
 local TR_LOOKAHEAD = 120
 local TR_POS_EVERY = 1.0      -- seconds between position file writes
@@ -1018,8 +1018,8 @@ tr_poll = function()
            and rec.en ~= "" then
             local n = tonumber(rec.n)
             -- Count DISTINCT lines: switching translation off and on restarts
-            -- the translator, which re-reads the chat from the top and
-            -- re-emits every line it already did, so a plain increment
+            -- the translator, which knows nothing of the lines it already did
+            -- and writes those around the playhead again, so a plain increment
             -- reported three times the work after three toggles.
             if tr_by_n[n] == nil then tr_count = tr_count + 1 end
             tr_by_n[n] = rec.en
