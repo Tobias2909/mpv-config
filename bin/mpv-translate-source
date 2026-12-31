@@ -648,6 +648,20 @@ def watched_to_the_end(srt_path, slack=60.0):
     return dur > 0 and pos >= dur - slack
 
 
+def background_gap(ranges, pos, rewind, dur):
+    """What to fill once the window in front of the playhead is covered.
+
+    From the playhead to the end first, and only then what lies before it. From
+    the start of the video on, somebody who opens a twelve hour stream at the
+    eighth hour waits for eight hours of it that are already behind them.
+    """
+    if pos is not None:
+        gap = ranges.first_gap(max(0.0, pos - rewind), dur)
+        if gap:
+            return gap
+    return ranges.first_gap(0.0, dur)
+
+
 def ahead_seconds(ranges, pos):
     """Contiguous transcribed seconds in front of the playhead.
 
@@ -975,8 +989,9 @@ def _run(opts, status):
         #   behind  -- the viewer is sitting on audio with no subtitles at all.
         #              Full speed, nothing else matters.
         #   ahead   -- topping the window up in front of the playhead. Paced.
-        #   fill    -- the rest of the video, for seeking later. Paced, and in
-        #              "ahead" mode not done at all.
+        #   fill    -- the rest of the video, on to the end and then the part
+        #              before the playhead. Paced, and in "ahead" mode not
+        #              done at all.
         gap, urgent = None, False
         if pos is not None:
             window_end = min(dur, pos + opts.lookahead)
@@ -1003,7 +1018,7 @@ def _run(opts, status):
                            ahead=round(ahead_seconds(ranges, pos), 1))
                 time.sleep(2.0)
                 continue
-            gap = ranges.first_gap(0.0, dur)
+            gap = background_gap(ranges, pos, opts.rewind, dur)
             if gap is None:
                 break                      # every second accounted for
         idle_note = False

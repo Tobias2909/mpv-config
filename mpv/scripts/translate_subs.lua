@@ -62,7 +62,8 @@ local o = {
     -- transcribed at full speed; everything else is filled in the background
     lookahead = 180,
     -- what the worker does once the window in front of the playhead is
-    -- covered. "whole" carries on and transcribes the entire video, so
+    -- covered. "whole" carries on and transcribes the entire video, on to its
+    -- end first and then the part before the playhead, so
     -- seeking is instant afterwards, at the cost of the gpu being busy for
     -- several minutes. "ahead" stops there and idles, keeping the gpu nearly
     -- free, at the cost of a short wait when seeking somewhere unvisited.
